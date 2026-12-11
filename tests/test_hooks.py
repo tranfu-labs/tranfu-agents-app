@@ -112,3 +112,64 @@ def test_antigravity_cli_install_status_uninstall_restore(tmp_path):
     assert tf_hooks.main(["--target", "antigravity", "--settings", str(settings), "restore"]) == 0
     cfg_restored, _ = tf_hooks._load_settings(settings)
     assert tf_hooks.ANTIGRAVITY_HOOK_KEY in cfg_restored
+
+
+def test_antigravity_ensure_skips_when_not_installed(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    tranfu_home = tmp_path / "tranfu"
+    tranfu_home.mkdir()
+    (tranfu_home / "tf_env.sh").write_text('export TF_SERVER="https://b.test"\n', encoding="utf-8")
+
+    detected, changed, actions = tf_hooks.ensure_antigravity(home=fake_home, tranfu_home=tranfu_home)
+    assert (detected, changed, actions) == (False, False, ["not detected"])
+    assert not (tranfu_home / "tf_env.antigravity.sh").exists()
+    assert not (fake_home / ".gemini" / "config" / "hooks.json").exists()
+
+
+def test_antigravity_ensure_generates_isolated_env_and_installs_hooks(tmp_path):
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+    tranfu_home = tmp_path / "tranfu"
+    tranfu_home.mkdir()
+    (tranfu_home / "tf_env.sh").write_text(
+        'export TF_SERVER="https://b.test"\n'
+        'export TF_KEY="secret"\n'
+        'export TF_OPERATOR="Wing"\n'
+        'export TF_AUTO_UPDATE="1"\n'
+        'export TF_RUNTIME="codex"\n'
+        'export TF_AGENT="M5 Macbook Pro Codex"\n'
+        'export TF_ROLE="写代码"\n'
+        'export TF_MODELS="gpt-5"\n',
+        encoding="utf-8",
+    )
+
+    detected, changed, _actions = tf_hooks.ensure_antigravity(home=fake_home, tranfu_home=tranfu_home)
+    assert (detected, changed) == (True, True)
+
+    env_text = (tranfu_home / "tf_env.antigravity.sh").read_text(encoding="utf-8")
+    assert 'export TF_SERVER="https://b.test"' in env_text
+    assert 'export TF_KEY="secret"' in env_text
+    assert 'export TF_OPERATOR="Wing"' in env_text
+    assert 'export TF_RUNTIME="antigravity"' in env_text
+    assert 'export TF_AGENT="Antigravity"' in env_text
+    assert "unset TF_ROLE TF_ABOUT TF_TIPS TF_MODELS" in env_text
+    assert "M5 Macbook Pro Codex" not in env_text
+    assert "写代码" not in env_text
+
+    hooks_file = fake_home / ".gemini" / "config" / "hooks.json"
+    assert hooks_file.exists()
+    cfg, _ = tf_hooks._load_settings(hooks_file)
+    assert tf_hooks.ANTIGRAVITY_HOOK_KEY in cfg
+
+    # Second ensure is a no-op
+    detected2, changed2, actions2 = tf_hooks.ensure_antigravity(home=fake_home, tranfu_home=tranfu_home)
+    assert (detected2, changed2, actions2) == (True, False, ["already installed"])
+
+
+def test_antigravity_ensure_respects_opt_out(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+    monkeypatch.setenv("TF_ANTIGRAVITY_HOOKS", "0")
+    detected, changed, actions = tf_hooks.ensure_antigravity(home=fake_home, tranfu_home=tmp_path)
+    assert (detected, changed, actions) == (False, False, ["disabled"])

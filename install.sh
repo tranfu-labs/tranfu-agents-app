@@ -329,6 +329,12 @@ fi
 if [ -z "$ANTIGRAVITY_HOOKS" ] && [ "$RUNTIME" = "antigravity" ]; then
   ANTIGRAVITY_HOOKS="install"
 fi
+if [ -z "$ANTIGRAVITY_HOOKS" ] && [ "${TF_ANTIGRAVITY_HOOKS:-}" != "0" ]; then
+  if [ -d "${HOME}/.gemini/antigravity" ] || [ -d "${HOME}/.gemini/antigravity-ide" ] \
+     || [ -d "${HOME}/.gemini/antigravity-cli" ] || [ -f "${HOME}/.gemini/config/config.json" ]; then
+    ANTIGRAVITY_HOOKS="ensure"
+  fi
+fi
 case "$RUNTIME" in
   openclaw|open-claw|claw-code)
     [ -z "$OPENCLAW_PLUGIN" ] && OPENCLAW_PLUGIN="install"
@@ -368,8 +374,8 @@ if [ -n "$CODEX_HOOKS" ] && [ "$CODEX_HOOKS" != "skip" ]; then
 fi
 if [ -n "$ANTIGRAVITY_HOOKS" ] && [ "$ANTIGRAVITY_HOOKS" != "skip" ]; then
   case "$ANTIGRAVITY_HOOKS" in
-    status|install|uninstall|restore) ;;
-    *) echo "Unknown --antigravity-hooks action: $ANTIGRAVITY_HOOKS (expected status|install|uninstall|restore|skip)"; exit 1;;
+    status|install|ensure|uninstall|restore) ;;
+    *) echo "Unknown --antigravity-hooks action: $ANTIGRAVITY_HOOKS (expected status|install|ensure|uninstall|restore|skip)"; exit 1;;
   esac
   echo ""
   echo "Antigravity hooks: $ANTIGRAVITY_HOOKS"
@@ -380,7 +386,9 @@ if [ -n "$ANTIGRAVITY_HOOKS" ] && [ "$ANTIGRAVITY_HOOKS" != "skip" ]; then
     python3 ~/.tranfu/tf_hooks.py --target antigravity "$ANTIGRAVITY_HOOKS" \
       || echo "  ! could not update Antigravity hooks — run: python3 ~/.tranfu/tf_hooks.py --target antigravity $ANTIGRAVITY_HOOKS"
   fi
-  [ "$ANTIGRAVITY_HOOKS" = "install" ] && echo "Start a new Antigravity conversation for hooks to take effect." || true
+  if [ "$ANTIGRAVITY_HOOKS" = "install" ] || [ "$ANTIGRAVITY_HOOKS" = "ensure" ]; then
+    echo "Start a new Antigravity conversation for hooks to take effect."
+  fi
 fi
 if [ "$OPENCLAW_PLUGIN" = "install" ]; then
   echo ""

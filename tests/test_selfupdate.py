@@ -183,3 +183,23 @@ def test_selfupdate_only_ensures_persisted_skill_schedule_choice(tmp_path, monke
                         lambda args, **_kwargs: calls.append(args) or Result())
     assert tf_selfupdate._ensure_skill_update_schedule() is True
     assert calls[0][-2:] == ["ensure-schedule", "--json"]
+
+
+def test_selfupdate_ensures_antigravity_hooks_and_respects_opt_out(tmp_path, monkeypatch):
+    _use_root(tmp_path, monkeypatch)
+    script = tmp_path / "tf_hooks.py"
+    script.write_text("# hooks\n", encoding="utf-8")
+    calls = []
+
+    class Result:
+        returncode = 0
+
+    monkeypatch.setattr(tf_selfupdate.subprocess, "run",
+                        lambda args, **_kwargs: calls.append(args) or Result())
+    assert tf_selfupdate._ensure_antigravity_hooks() is True
+    assert calls[0][-4:] == ["--target", "antigravity", "ensure", "--quiet"]
+
+    calls.clear()
+    monkeypatch.setenv("TF_ANTIGRAVITY_HOOKS", "0")
+    assert tf_selfupdate._ensure_antigravity_hooks() is False
+    assert calls == []
