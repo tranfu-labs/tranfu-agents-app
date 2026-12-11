@@ -50,6 +50,21 @@ export const CODEX_STEP_ACTIONS: Record<string, StepCopy> = {
   list_mcp_resources: copy('正在查看 MCP 资源', 'Listing MCP resources'),
 }
 
+export const ANTIGRAVITY_STEP_ACTIONS: Record<string, StepCopy> = {
+  run_command: copy('正在执行命令', 'Running a command'),
+  read_file: copy('正在读取文件', 'Reading a file'),
+  edit_file: copy('正在修改文件', 'Editing a file'),
+  write_file: copy('正在写入文件', 'Writing a file'),
+  invoke_subagent: copy('正在调用子 Agent', 'Running a sub-agent'),
+  send_message: copy('正在发送协作者消息', 'Sending an agent message'),
+  manage_subagents: copy('正在管理子 Agent', 'Managing sub-agents'),
+  manage_task: copy('正在管理后台任务', 'Managing a background task'),
+  search_web: copy('正在联网搜索', 'Searching the web'),
+  ask_question: copy('正在等待用户回答', 'Waiting for a user answer'),
+  schedule: copy('正在安排定时唤醒', 'Scheduling a wakeup'),
+  run_workflow: copy('正在执行工作流', 'Running a workflow'),
+}
+
 export const MCP_STEP_ACTIONS: Record<string, Record<string, StepCopy>> = {
   'claude-code': {
     'mcp__Claude_Browser__computer': copy('正在操作浏览器', 'Controlling the browser'),
@@ -97,7 +112,9 @@ function actionFor(runtime: string, toolName: string): StepCopy | undefined {
     ? CLAUDE_STEP_ACTIONS
     : normalizedRuntime === 'codex'
       ? CODEX_STEP_ACTIONS
-      : undefined
+      : (normalizedRuntime === 'antigravity' || normalizedRuntime === 'agy')
+        ? ANTIGRAVITY_STEP_ACTIONS
+        : undefined
   const direct = normalizedAction(actions, toolName)
   if (direct) return direct
   return normalizedAction(MCP_STEP_ACTIONS[normalizedRuntime], toolName)

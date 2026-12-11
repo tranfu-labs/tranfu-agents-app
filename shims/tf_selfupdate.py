@@ -311,6 +311,25 @@ def _ensure_dsh_plugin():
         return False
 
 
+def _ensure_antigravity_hooks():
+    """Best-effort Antigravity hooks setup (no-op when Antigravity is not
+    installed), independent of the manifest throttle so existing users pick up
+    Antigravity tracking automatically after update or fresh AGY install."""
+    if os.environ.get("TF_ANTIGRAVITY_HOOKS") == "0":
+        return False
+    script = ROOT / "tf_hooks.py"
+    if not script.exists():
+        return False
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), "--target", "antigravity", "ensure", "--quiet"],
+            timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def update_once():
     if os.environ.get("TF_AUTO_UPDATE") == "0":
         return False
@@ -357,6 +376,10 @@ def main():
     # After the files are refreshed, so a just-shipped bundle is what gets linked.
     try:
         _ensure_dsh_plugin()
+    except Exception:
+        pass
+    try:
+        _ensure_antigravity_hooks()
     except Exception:
         pass
 

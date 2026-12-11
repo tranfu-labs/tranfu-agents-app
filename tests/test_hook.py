@@ -624,3 +624,139 @@ def test_hook_log_concurrent_appends_are_atomic(tmp_path, monkeypatch):
     assert len(lines) == 400
     for ln in lines:
         json.loads(ln)  # 不抛 = 行未交错
+
+
+# ---------- Google Antigravity (camelCase protojson hooks) ----------
+
+def test_antigravity_sessionstart_and_preinvocation():
+    start = _args({
+        "hookEventName": "SessionStart",
+        "conversationId": "conv-root-1",
+        "rootConversationId": "conv-root-1",
+    })
+    assert start[start.index("--status") + 1] == "started"
+    assert start[start.index("--session") + 1] == "conv-root-1"
+    assert "--profile" in start
+    assert "--parent" not in start
+
+    inv = _args({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-root-1",
+        "rootConversationId": "conv-root-1",
+        "invocationNum": 0,
+    })
+    assert inv[inv.index("--status") + 1] == "running"
+    assert inv[inv.index("--step") + 1] == "prompt"
+    assert inv[inv.index("--session") + 1] == "conv-root-1"
+    assert tf_hook._heartbeat_mode({
+        "hookEventName": "PreInvocation", "conversationId": "conv-root-1",
+    }) == "start"
+
+
+def test_antigravity_posttooluse_extracts_toolcall_and_subagent_parent():
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-child-1",
+        "rootConversationId": "conv-root-1",
+        "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "sleep 5"}},
+    })
+    assert a[a.index("--status") + 1] == "running"
+    assert a[a.index("--step") + 1] == "tool done: run_command"
+    assert a[a.index("--session") + 1] == "conv-child-1"
+    assert a[a.index("--parent") + 1] == "conv-root-1"
+    assert tf_hook._heartbeat_mode({
+        "hookEventName": "PostToolUse", "conversationId": "conv-child-1",
+    }) == "start"
+
+
+def test_antigravity_stop_fully_idle_false_keeps_running_and_heartbeat():
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-root-1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": False,
+    }
+    a = _args(payload)
+    assert a[a.index("--status") + 1] == "running"
+    assert a[a.index("--step") + 1] == "waiting for background tasks"
+    assert a[a.index("--session") + 1] == "conv-root-1"
+    assert tf_hook._heartbeat_mode(payload) == "start"
+
+
+def test_antigravity_stop_fully_idle_true_or_abort_stops_heartbeat():
+    done_payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-root-1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": True,
+    }
+    a = _args(done_payload)
+    assert a[a.index("--status") + 1] == "done"
+    assert a[a.index("--step") + 1] == "turn end"
+    assert tf_hook._heartbeat_mode(done_payload) == "stop"
+
+    err_payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-root-1",
+        "terminationReason": "ERROR",
+        "fullyIdle": False,
+    }
+    e = _args(err_payload)
+    assert e[e.index("--status") + 1] == "error"
+    assert e[e.index("--step") + 1] == "turn error"
+    assert tf_hook._heartbeat_mode(err_payload) == "stop"
+
+    cancel_payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-root-1",
+        "terminationReason": "USER_CANCELED",
+        "fullyIdle": False,
+    }
+    c = _args(cancel_payload)
+    assert c[c.index("--status") + 1] == "done"
+    assert tf_hook._heartbeat_mode(cancel_payload) == "stop"
+
+
+def test_antigravity_main_emits_protojson_stdout_and_drives_heartbeat(monkeypatch, capsys):
+    reported = []
+    hb_calls = []
+    monkeypatch.setattr(tf_hook, "_run_report", lambda rargs, **kw: reported.append(rargs))
+    monkeypatch.setattr(tf_hook, "_heartbeat_action", lambda action, d: hb_calls.append((action, d["conversationId"])))
+    monkeypatch.setattr(tf_hook, "_spawn_selfupdate", lambda _d: None)
+
+    waiting_stop = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg-1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": False,
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(waiting_stop)))
+    tf_hook.main()
+    out = capsys.readouterr().out
+    assert json.loads(out) == {}
+    assert hb_calls == [("start", "conv-bg-1")]
+    assert reported[-1][reported[-1].index("--status") + 1] == "running"
+
+    final_stop = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg-1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": True,
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(final_stop)))
+    tf_hook.main()
+    out = capsys.readouterr().out
+    assert json.loads(out) == {}
+    assert hb_calls == [("start", "conv-bg-1"), ("stop", "conv-bg-1")]
+    assert reported[-1][reported[-1].index("--status") + 1] == "done"
+
+
+def test_claude_main_keeps_empty_stdout(monkeypatch, capsys):
+    monkeypatch.setattr(tf_hook, "_run_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_heartbeat_action", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_spawn_selfupdate", lambda _d: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "Stop", "session_id": "s-claude",
+    })))
+    tf_hook.main()
+    assert capsys.readouterr().out == ""

@@ -153,6 +153,8 @@ def check_hooks(rt):
         return _hooks_status("claude")
     if rt == "codex":
         return _hooks_status("codex")
+    if rt in ("antigravity", "agy"):
+        return _hooks_status("antigravity")
     if rt == "hermes":
         cfg = HOME / ".hermes" / "config.yaml"
         ok = False

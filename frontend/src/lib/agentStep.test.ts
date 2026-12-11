@@ -77,6 +77,8 @@ test('tool done uses completion wording while ordinary steps stay intact', () =>
   assert.deepEqual(present('codex', null, 'waiting', 'zh'), { text: '等待', showMarker: false })
   assert.deepEqual(present('codex', 'tool: Bash', 'running', 'zh'), { text: '正在执行命令', showMarker: true })
   assert.deepEqual(present('codex', 'tool done: Bash', 'running', 'zh'), { text: '已完成执行命令', showMarker: true })
+  assert.equal(text('antigravity', 'tool done: run_command', 'running', 'zh'), '已完成执行命令')
+  assert.equal(text('antigravity', 'tool done: invoke_subagent', 'running', 'en'), 'Finished running a sub-agent')
 })
 
 test('all board step entrances use the shared formatter', () => {

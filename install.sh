@@ -18,12 +18,16 @@
 # Codex:
 #   --runtime codex installs idempotent user-level hooks by default.
 #   Use --no-codex-hooks to skip, or --codex-hooks status|install|uninstall|restore.
+# Antigravity (Google Antigravity / AGY):
+#   --runtime antigravity installs idempotent user-level hooks by default.
+#   Use --no-antigravity-hooks to skip, or --antigravity-hooks status|install|uninstall|restore.
 set -e
 SERVER=""; KEY=""; OPERATOR="$USER"; RUNTIME=""; AGENT=""; ROLE=""; ABOUT=""; TIPS=""; MODELS=""
 AUTO_UPDATE="${TF_AUTO_UPDATE:-1}"
 SKILL_AUTO_UPDATE="${TF_SKILL_AUTO_UPDATE:-1}"
 CLAUDE_HOOKS=""; CLAUDE_SETTINGS=""
 CODEX_HOOKS=""; CODEX_SETTINGS=""
+ANTIGRAVITY_HOOKS=""; ANTIGRAVITY_SETTINGS=""
 OPENCLAW_PLUGIN=""
 while [ $# -gt 0 ]; do case "$1" in
   --server) SERVER="$2"; shift 2;; --key) KEY="$2"; shift 2;;
@@ -43,6 +47,10 @@ while [ $# -gt 0 ]; do case "$1" in
   --no-codex-hooks) CODEX_HOOKS="skip"; shift;;
   --codex-hooks) CODEX_HOOKS="$2"; shift 2;;
   --codex-settings) CODEX_SETTINGS="$2"; shift 2;;
+  --install-antigravity-hooks) ANTIGRAVITY_HOOKS="install"; shift;;
+  --no-antigravity-hooks) ANTIGRAVITY_HOOKS="skip"; shift;;
+  --antigravity-hooks) ANTIGRAVITY_HOOKS="$2"; shift 2;;
+  --antigravity-settings) ANTIGRAVITY_SETTINGS="$2"; shift 2;;
   --install-openclaw-plugin) OPENCLAW_PLUGIN="install"; shift;;
   --no-openclaw-plugin) OPENCLAW_PLUGIN="skip"; shift;;
   *) shift;; esac; done
@@ -86,6 +94,7 @@ _detect_runtime() {
   if [ -n "${OPENCLAW_AGENT_ID:-}" ] || [ -n "${OPENCLAW_HOME:-}" ]; then echo "openclaw"; return; fi
   if [ -n "${HERMES_SESSION:-}" ] || [ -n "${HERMES_HOME:-}" ]; then echo "hermes"; return; fi
   if [ -n "${DSH_SESSION_ID:-}" ] || [ -n "${DSH_SHELL:-}" ]; then echo "dsh"; return; fi
+  if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ]; then echo "antigravity"; return; fi
   echo ""
 }
 if [ -z "$RUNTIME" ]; then
@@ -293,7 +302,7 @@ TF_WITH_PROFILE=1 python3 ~/.tranfu/tf_report.py \
 
 echo ""
 echo "Done. New shells pick up the config automatically (or: source $PROFILE)."
-if [ "$RUNTIME" = "claude-code" ] || [ "$RUNTIME" = "codex" ]; then
+if [ "$RUNTIME" = "claude-code" ] || [ "$RUNTIME" = "codex" ] || [ "$RUNTIME" = "antigravity" ]; then
   echo "${RUNTIME} reports through hooks after restart. For one-off CLI runs you can still use:"
   echo "  tf-run --runtime ${RUNTIME} --agent \"${AGENT:-<label>}\" --task \"…\" -- ${RUNTIME%%-*}"
 elif [ "$RUNTIME" = "hermes" ]; then
@@ -316,6 +325,15 @@ if [ -z "$CLAUDE_HOOKS" ] && [ "$RUNTIME" = "claude-code" ]; then
 fi
 if [ -z "$CODEX_HOOKS" ] && [ "$RUNTIME" = "codex" ]; then
   CODEX_HOOKS="install"
+fi
+if [ -z "$ANTIGRAVITY_HOOKS" ] && [ "$RUNTIME" = "antigravity" ]; then
+  ANTIGRAVITY_HOOKS="install"
+fi
+if [ -z "$ANTIGRAVITY_HOOKS" ] && [ "${TF_ANTIGRAVITY_HOOKS:-}" != "0" ]; then
+  if [ -d "${HOME}/.gemini/antigravity" ] || [ -d "${HOME}/.gemini/antigravity-ide" ] \
+     || [ -d "${HOME}/.gemini/antigravity-cli" ] || [ -f "${HOME}/.gemini/config/config.json" ]; then
+    ANTIGRAVITY_HOOKS="ensure"
+  fi
 fi
 case "$RUNTIME" in
   openclaw|open-claw|claw-code)
@@ -353,6 +371,24 @@ if [ -n "$CODEX_HOOKS" ] && [ "$CODEX_HOOKS" != "skip" ]; then
       || echo "  ! could not update Codex hooks — run: python3 ~/.tranfu/tf_hooks.py --target codex $CODEX_HOOKS"
   fi
   [ "$CODEX_HOOKS" = "install" ] && echo "Restart Codex for hooks to take effect. If Codex asks to trust the new hook, approve it once." || true
+fi
+if [ -n "$ANTIGRAVITY_HOOKS" ] && [ "$ANTIGRAVITY_HOOKS" != "skip" ]; then
+  case "$ANTIGRAVITY_HOOKS" in
+    status|install|ensure|uninstall|restore) ;;
+    *) echo "Unknown --antigravity-hooks action: $ANTIGRAVITY_HOOKS (expected status|install|ensure|uninstall|restore|skip)"; exit 1;;
+  esac
+  echo ""
+  echo "Antigravity hooks: $ANTIGRAVITY_HOOKS"
+  if [ -n "$ANTIGRAVITY_SETTINGS" ]; then
+    python3 ~/.tranfu/tf_hooks.py --target antigravity --settings "$ANTIGRAVITY_SETTINGS" "$ANTIGRAVITY_HOOKS" \
+      || echo "  ! could not update Antigravity hooks — run: python3 ~/.tranfu/tf_hooks.py --target antigravity $ANTIGRAVITY_HOOKS"
+  else
+    python3 ~/.tranfu/tf_hooks.py --target antigravity "$ANTIGRAVITY_HOOKS" \
+      || echo "  ! could not update Antigravity hooks — run: python3 ~/.tranfu/tf_hooks.py --target antigravity $ANTIGRAVITY_HOOKS"
+  fi
+  if [ "$ANTIGRAVITY_HOOKS" = "install" ] || [ "$ANTIGRAVITY_HOOKS" = "ensure" ]; then
+    echo "Start a new Antigravity conversation for hooks to take effect."
+  fi
 fi
 if [ "$OPENCLAW_PLUGIN" = "install" ]; then
   echo ""
