@@ -83,11 +83,12 @@ agent 机器                         中心服务器(单容器)                 
     tfs 子进程 PATH 仅前置其入口 bin 目录以解析 NVM 等同目录 node,不得加载用户 shell rc;
   - `tf_report.py` 组装并 POST 事件(可带 `--profile`;可选 `--skill` 上报本会话使用过的 Skill 名;
     OpenClaw 插件可带 `skill_mode=equipped` 上报装备态);
-  - `tf_heartbeat.py` 为 Claude Code / Codex 每个 session 维护 detached turn 心跳;周期 `running` 事件走 no-spool,
+  - `tf_heartbeat.py` 为 Claude Code / Codex / Antigravity 每个 session 维护 detached turn 心跳;周期 `running` 事件走 no-spool,
     Stop/SessionEnd 以请求顺序时间写 terminal tombstone,宿主检查可靠时 daemon 只续软 lease;距最近真实 hook 默认
     4 小时的硬截止、宿主消失或不可用 TTL 到期均最多发送一次 `idle` 关段;
   - `tf_client.sh` + `wrapper/tf-run` bash 封装(started 带 profile,心跳,done/error);
-  - `tf_hook.py` Claude Code / Codex / Hermes 钩子分发器(读 stdin 事件→状态/Skill 使用→调 tf_report;
+  - `tf_hook.py` Claude Code / Codex / Antigravity / Hermes 钩子分发器(读 stdin 事件→状态/Skill 使用→调 tf_report;
+    Antigravity 支持 camelCase 载荷、`PreInvocation` / `PostToolUse` / `Stop(fullyIdle)` 后台等待保持心跳与 protojson `{}` 输出;
     Claude Code 识别 `Skill` 工具调用,并在 `Stop` / `SessionEnd` 按位置守门扫描 transcript 里的真实斜杠 skill,
     过滤 Claude Code 内置 UI 命令;Hermes 识别 `skill_view`;
     Codex 在轮次/会话结束时拉起 `tf_rollout_scan.py`;
@@ -98,7 +99,7 @@ agent 机器                         中心服务器(单容器)                 
   - `openclaw/` OpenClaw 原生 JS 插件:在进程内 `llm_input` 只解析 prompt 注入块里的 Skill 名,
     `session_end` 以 `skill_mode=equipped` 排队后台上报装备态,hook 不等待网络;只出站到 M1,不依赖 Python shim,
     不得记录 prompt 正文;
-  - `tf_hooks.py` Claude Code / Codex hooks JSON 幂等安装、卸载、恢复管理器;
+  - `tf_hooks.py` Claude Code / Codex / Antigravity hooks JSON 幂等安装、卸载、恢复管理器;
   - `tf_codex_hook_guard.py` Codex 用户 Hook 信任健康守护:通过 app-server `hooks/list` 读取真实 hash/信任状态,
     仅对完整唯一的已信任 group 纯换序做备份+原子重排+写后复查,新 hash 只去重通知用户打开 `/hooks`;
     macOS managed LaunchAgent 监听 `~/.codex/hooks.json` 并每 300 秒兜底检查(ADR-0024);

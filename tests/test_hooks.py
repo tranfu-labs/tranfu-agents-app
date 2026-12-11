@@ -63,3 +63,52 @@ def test_claude_cli_does_not_manage_codex_guard(tmp_path, monkeypatch):
         lambda *_args: (_ for _ in ()).throw(AssertionError("must not run")),
     )
     assert tf_hooks.main(["--target", "claude", "--settings", str(settings), "install"]) == 0
+
+
+def test_antigravity_install_preserves_other_named_hooks_and_is_idempotent():
+    cfg = {
+        "user-linter": {
+            "PostToolUse": [
+                {"matcher": "edit_file", "hooks": [{"type": "command", "command": "./lint.sh"}]}
+            ]
+        }
+    }
+    changed, actions = tf_hooks.install_hooks(cfg, "antigravity")
+    assert changed is True
+    assert "user-linter" in cfg
+    entry = cfg[tf_hooks.ANTIGRAVITY_HOOK_KEY]
+    assert entry["enabled"] is True
+    assert set(entry.keys()) == {"enabled", "SessionStart", "PreInvocation", "PostToolUse", "Stop"}
+    # Flat lists for SessionStart / PreInvocation / Stop; grouped matcher for PostToolUse
+    assert "tf_env.antigravity.sh" in entry["SessionStart"][0]["command"]
+    assert "tf_env.antigravity.sh" in entry["PreInvocation"][0]["command"]
+    assert "tf_env.antigravity.sh" in entry["Stop"][0]["command"]
+    assert entry["PostToolUse"][0]["matcher"] == "*"
+    assert "tf_env.antigravity.sh" in entry["PostToolUse"][0]["hooks"][0]["command"]
+    assert tf_hooks.hook_counts(cfg, "antigravity") == {
+        "SessionStart": 1, "PreInvocation": 1, "PostToolUse": 1, "Stop": 1,
+    }
+
+    changed2, actions2 = tf_hooks.install_hooks(cfg, "antigravity")
+    assert changed2 is False and actions2 == ["already installed"]
+
+
+def test_antigravity_cli_install_status_uninstall_restore(tmp_path):
+    settings = tmp_path / "hooks.json"
+    settings.write_text('{"custom-hook": {"Stop": [{"type": "command", "command": "echo hi"}]}}\n',
+                        encoding="utf-8")
+
+    assert tf_hooks.main(["--target", "antigravity", "--settings", str(settings), "install"]) == 0
+    assert tf_hooks.main(["--target", "antigravity", "--settings", str(settings), "status", "--json"]) == 0
+    cfg, _ = tf_hooks._load_settings(settings)
+    assert "custom-hook" in cfg
+    assert tf_hooks.ANTIGRAVITY_HOOK_KEY in cfg
+
+    assert tf_hooks.main(["--target", "antigravity", "--settings", str(settings), "uninstall"]) == 0
+    cfg_after, _ = tf_hooks._load_settings(settings)
+    assert "custom-hook" in cfg_after
+    assert tf_hooks.ANTIGRAVITY_HOOK_KEY not in cfg_after
+
+    assert tf_hooks.main(["--target", "antigravity", "--settings", str(settings), "restore"]) == 0
+    cfg_restored, _ = tf_hooks._load_settings(settings)
+    assert tf_hooks.ANTIGRAVITY_HOOK_KEY in cfg_restored

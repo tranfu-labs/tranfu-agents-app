@@ -29,12 +29,13 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# event -> (status, step, attach_profile). Both Claude/Codex CamelCase names and
-# Hermes snake_case names map to the same report semantics.
+# event -> (status, step, attach_profile). Both Claude/Codex/Antigravity
+# CamelCase names and Hermes snake_case names map to the same report semantics.
 MAP = {
-    # Claude Code / Codex
+    # Claude Code / Codex / Antigravity
     "SessionStart":     ("started", "session start", True),
     "UserPromptSubmit": ("running", "prompt",        False),
+    "PreInvocation":    ("running", "prompt",        False),
     "PreToolUse":       ("running", "tool",          False),
     "PostToolUse":      ("running", "tool done",     False),
     "Stop":             ("done",    "turn end",      False),
@@ -49,7 +50,7 @@ MAP = {
 }
 PRE_TOOL = ("PreToolUse", "pre_tool_call")
 POST_TOOL = ("PostToolUse", "post_tool_call")
-TURN_HEARTBEAT_START_EVENTS = ("UserPromptSubmit", "PreToolUse")
+TURN_HEARTBEAT_START_EVENTS = ("UserPromptSubmit", "PreToolUse", "PreInvocation", "PostToolUse")
 TURN_HEARTBEAT_STOP_EVENTS = ("Stop", "SessionEnd")
 SKILL_TOOLS = {"skill", "skill_view"}
 # Self-update checks piggy-back on these hook events. SessionStart is the
@@ -103,14 +104,50 @@ def _skill_name(d, ev, tool):
     return ""
 
 
+def _is_antigravity_payload(d):
+    return isinstance(d, dict) and bool(d.get("hookEventName"))
+
+
 def _event_name(d):
-    return d.get("hook_event_name") or d.get("event") or d.get("type") or ""
+    return (d.get("hook_event_name") or d.get("hookEventName")
+            or d.get("event") or d.get("type") or "")
 
 
 def _session_id(d):
     session_obj = d.get("session") if isinstance(d.get("session"), dict) else {}
-    return (d.get("session_id") or d.get("conversation_id") or d.get("thread_id")
+    return (d.get("session_id") or d.get("conversationId")
+            or d.get("conversation_id") or d.get("thread_id")
             or session_obj.get("id") or "")
+
+
+def _tool_name(d):
+    tool = d.get("tool_name") or d.get("tool") or d.get("toolCall") or ""
+    if isinstance(tool, dict):
+        tool = tool.get("name") or tool.get("tool_name") or ""
+    return str(tool) if tool else ""
+
+
+def _is_waiting_stop(d):
+    """Antigravity Stop with fullyIdle=False means the turn ended only to wait
+    for background tasks (e.g. async shell scripts or subagents) to wake it up.
+    Keep the session active and heartbeat alive unless aborted/errored."""
+    if not isinstance(d, dict) or _event_name(d) != "Stop":
+        return False
+    if d.get("fullyIdle") is not False:
+        return False
+    reason = str(d.get("terminationReason") or "").upper()
+    return reason not in ("ERROR", "USER_CANCELED")
+
+
+def _heartbeat_mode(d):
+    ev = _event_name(d)
+    if ev in TURN_HEARTBEAT_START_EVENTS:
+        return "start"
+    if ev == "Stop":
+        return "start" if _is_waiting_stop(d) else "stop"
+    if ev in TURN_HEARTBEAT_STOP_EVENTS:
+        return "stop"
+    return None
 
 
 def resolve(d):
@@ -122,9 +159,12 @@ def resolve(d):
     if ev not in MAP:
         return None
     status, step, prof = MAP[ev]
-    tool = d.get("tool_name") or d.get("tool") or ""
-    if isinstance(tool, dict):
-        tool = tool.get("name") or tool.get("tool_name") or ""
+    if ev == "Stop":
+        if str(d.get("terminationReason") or "").upper() == "ERROR":
+            status, step = "error", "turn error"
+        elif _is_waiting_stop(d):
+            status, step = "running", "waiting for background tasks"
+    tool = _tool_name(d)
     if ev in PRE_TOOL and tool:
         step = f"tool: {tool}"
     elif ev in POST_TOOL and tool:
@@ -132,8 +172,12 @@ def resolve(d):
     session_obj = d.get("session") if isinstance(d.get("session"), dict) else {}
     extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
     sid = _session_id(d)
+    root_cid = d.get("rootConversationId") or ""
+    if root_cid and str(root_cid) == str(sid):
+        root_cid = ""
     # subagent -> parent run, so the agent tree can be reconstructed (TATP §1)
     parent = (d.get("parent_session_id") or d.get("parent_id")
+              or d.get("parentConversationId") or root_cid
               or extra.get("parent_session_id") or session_obj.get("parent_id") or "")
     args = ["--status", status, "--step", step]
     if sid:
@@ -260,8 +304,7 @@ def _hook_owner_pid():
 
 
 def _heartbeat_action(action, d):
-    ev = _event_name(d)
-    if ev not in TURN_HEARTBEAT_START_EVENTS + TURN_HEARTBEAT_STOP_EVENTS:
+    if _heartbeat_mode(d) is None:
         return
     sid = _session_id(d)
     if not sid:
@@ -478,17 +521,16 @@ def main():
     rargs = resolve(d)
     if rargs is not None:
         ev = _event_name(d)
-        tool = d.get("tool_name") or d.get("tool") or ""
-        if isinstance(tool, dict):
-            tool = tool.get("name") or tool.get("tool_name") or ""
-        if ev in TURN_HEARTBEAT_STOP_EVENTS:
+        tool = _tool_name(d)
+        hb_mode = _heartbeat_mode(d)
+        if hb_mode == "stop":
             _heartbeat_action("stop", d)
         _run_report(rargs,
                     ev=ev,
-                    tool=str(tool) if tool else "",
+                    tool=tool,
                     sid=_session_id(d),
                     skill=_skill_name(d, ev, tool))
-        if ev in TURN_HEARTBEAT_START_EVENTS:
+        if hb_mode == "start":
             _heartbeat_action("start", d)
     try:
         scan_codex_skills(d)
@@ -498,6 +540,12 @@ def main():
         scan_claude_skills(d)
     except Exception:
         pass  # telemetry must never break the session
+    if _is_antigravity_payload(d):
+        try:
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@
 3. **装完即注册**:安装末尾发送一条 `started --profile` 事件,使看板立刻出现卡且详情有内容。
 4. 服务端 `/shims/{path}` 仅提供 `shims/` 目录内文件,且拒绝目录穿越;`/install.sh` 提供仓库 `install.sh`;
    `/shims/manifest` 提供当前 shim 文件清单、安装目标、sha256 与内容版本。
-5. 接入路径并存:`tf-run`(任意 CLI)、Claude Code / Codex 钩子(`tf_hook.py` + `tf_hooks.py`,见 ADR-0009/0010)、
+5. 接入路径并存:`tf-run`(任意 CLI)、Claude Code / Codex / Antigravity 钩子(`tf_hook.py` + `tf_hooks.py`,见 ADR-0009/0010)、
    Hermes shell hooks(`tf-hermes-hook.sh` + `tf_hook.py`)、MCP reporter(桌面/黑盒)。
 6. **hooks 安装必须幂等且可回退**:`--runtime claude-code` 默认维护 `~/.claude/settings.json`;
-   `--runtime codex` 默认维护 `~/.codex/hooks.json`;重复安装不重复追加,卸载只移除 TRANFU hook,写入前生成
+   `--runtime codex` 默认维护 `~/.codex/hooks.json`;`--runtime antigravity` 默认维护 `~/.gemini/config/hooks.json` 的 `"tranfu-telemetry"` 命名钩子(`SessionStart` / `PreInvocation` / `PostToolUse` / `Stop`,不接权限门禁 `PreToolUse`,按 protojson 输出 `{}`);重复安装不重复追加,卸载只移除 TRANFU hook,写入前生成
    `*.tranfu.bak.*` 备份,且不得把 `TF_KEY` 写进 hooks JSON。Hermes 使用 `~/.hermes/config.yaml` 的 shell hooks,
    安装器提供配置片段,hook wrapper 从 `~/.tranfu/tf_env.hermes.sh` 读取身份与密钥。
 7. **同一 agent 始终用同一套 `operator/runtime/agent`**;漏掉 `--agent` 会退化为按 runtime 显示(产生独立卡)。
@@ -68,12 +68,12 @@
     `frontend/dist` 根目录提供,并走白名单与路径穿越保护。
     TRANFU//AGENTS head/manifest 引用到的浏览器与 PWA icon 文件包括未版本化兼容文件与版本化实体文件;
     带点静态路径不得落入 SPA fallback。
-13. **turn heartbeat shim 的生命周期必须按 session 隔离。** `UserPromptSubmit` / `PreToolUse` 触发
-    start/touch,`Stop` / `SessionEnd` 只写目标 session 的 drain 标记并立即返回,不等待 daemon ack、网络
+13. **turn heartbeat shim 的生命周期必须按 session 隔离。** `UserPromptSubmit` / `PreToolUse` / `PreInvocation` / `PostToolUse` 触发
+    start/touch,`Stop` / `SessionEnd` 只写目标 session 的 drain 标记并立即返回(Antigravity `Stop` 携带 `fullyIdle=false` 且非 `ERROR`/`USER_CANCELED` 时保持 `running` 与心跳活跃以覆盖后台脚本/异步任务等待时长,直至 `fullyIdle=true` 再停止),不等待 daemon ack、网络
     请求或秒级退出;daemon 以不超过 250ms 的控制轮询停止后续 heartbeat。重复 start 只能保留一个 daemon,
     不同 session 可并发。daemon 每轮可靠检查宿主 PID 及启动身份时自续租;仅在宿主检查不可用时 TTL 才
     作为绝对孤儿兜底。宿主明确消失或 TTL 到期时发送一次 `idle` 后退出并清理状态,不发送 `error`。
-    不接入 `PostToolUse`,所有进程、信号、文件、网络失败必须静默且不得阻塞宿主 agent。
+    所有进程、信号、文件、网络失败必须静默且不得阻塞宿主 agent。
 14. **每日 Skill 自动更新必须与 tfs 分层。** stdlib-only `tf_skill_update.py` 只负责用户级调度、更新前备份、
     有界状态与显式整轮回滚。runner 先调用 `tfs update --skills-only --check-only --json`,只取
     `status=outdated` 且含绝对 `path` 的计划项,不按 scope/runtime 过滤;所有计划目标和

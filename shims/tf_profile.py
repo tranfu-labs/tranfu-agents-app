@@ -32,7 +32,8 @@ from pathlib import Path
 HOME = Path.home()
 SHIM_DIR = Path(os.environ.get("TF_TRANFU_HOME") or Path(__file__).resolve().parent)
 RT_LABEL = {"claude-code": "Claude Code", "claude-desktop": "Claude Desktop",
-            "codex": "Codex", "open-claw": "OpenClaw", "openclaw": "OpenClaw",
+            "codex": "Codex", "antigravity": "Antigravity", "agy": "Antigravity",
+            "open-claw": "OpenClaw", "openclaw": "OpenClaw",
             "hermes": "Hermes", "dsh": "DSH", "manus": "Manus", "mulerun": "MuleRun", "chatgpt": "ChatGPT"}
 # OpenClaw registers as "openclaw" (no hyphen); "open-claw" is kept as the
 # dashboard/runtime alias. Its CLI is `openclaw` (not `claw`). OpenClaw skill
@@ -107,6 +108,11 @@ def detect_terminal():
 def detect_version(runtime):
     rt = (runtime or "").lower()
     label = RT_LABEL.get(rt, runtime)
+    if rt in ("antigravity", "agy"):
+        ls_ver = (os.environ.get("ANTIGRAVITY_LS_VERSION") or "").strip()
+        if ls_ver:
+            m = re.search(r"\d+\.\d+(\.\d+)?", ls_ver)
+            return f"{label} {m.group(0)}" if m else f"{label} {ls_ver}"
     cmd = VER_CMD.get(rt)
     if cmd:
         out = _sh(cmd)
@@ -127,6 +133,7 @@ def detect_mcp(runtime, cwd):
         Path(cwd) / ".claude" / "settings.json",
         HOME / ".claude" / "settings.json",
         HOME / ".codex" / "config.json",
+        HOME / ".gemini" / "config" / "mcp_config.json",
     ]
     for c in json_candidates:
         d = _read_json(c)
@@ -190,6 +197,10 @@ def _skill_sources(runtime, cwd):
         return [nested(HOME / ".hermes" / "skills", skip_symlinks=False)]
     if rt == "codex":
         return [flat(HOME / ".codex" / "skills"), flat(Path(cwd) / ".codex" / "skills")]
+    if rt in ("antigravity", "agy"):
+        return [nested(HOME / ".gemini" / "config" / "skills", skip_symlinks=False),
+                nested(HOME / ".agents" / "skills", skip_symlinks=False),
+                nested(Path(cwd) / ".agents" / "skills", skip_symlinks=False)]
     if rt in ("openclaw", "open-claw"):
         # OpenClaw skill precedence (docs.openclaw.ai): <workspace>/skills (per-agent)
         # > ~/.agents/skills (machine-shared) > ~/.openclaw/skills (managed/local).
