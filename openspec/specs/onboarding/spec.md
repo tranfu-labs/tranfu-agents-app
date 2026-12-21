@@ -76,12 +76,22 @@
     所有进程、信号、文件、网络失败必须静默且不得阻塞宿主 agent。
 14. **每日 Skill 自动更新必须与 tfs 分层。** stdlib-only `tf_skill_update.py` 只负责用户级调度、更新前备份、
     有界状态与显式整轮回滚。runner 先调用 `tfs update --skills-only --check-only --json`,只取
-    `status=outdated` 且含绝对 `path` 的计划项,不按 scope/runtime 过滤;所有计划目标和
-    `~/.tfs/installed.json` 备份成功后,只调用
-    `tfs update --skills-only --json`,不得添加 scope/runtime/self/force/ack-deletions 参数。
-    任一 outdated 项缺有效 path 或计划 JSON 无效时必须停止,不得回退 `tfs installed --json` 全量枚举。
+    `status=outdated` 的计划项,优先使用其绝对 `path`,不按 scope/runtime 过滤;仅当旧版 `tfs <= 0.7.0`
+    省略 `path` 键时,才纯 JSON 读取本地 `~/.tfs/installed.json` 按规范化 `(name, runtime, scope)` 做严格唯一匹配
+    (`len(matches) == 1`,绝不调用 `tfs installed --json` 或访问无关 `project`/Documents 路径,`tfs 0.5.0` 缺省
+    `scope` 按 `user` 匹配并在存在同键 `profile` 项时 fail-closed)。所有计划目标和 `~/.tfs/installed.json`
+    备份成功后,只调用 `tfs update --skills-only --json`,不得添加 scope/runtime/self/force/ack-deletions 参数。
+    `outdated` 计划为空时不创建空备份 run、不淘汰既有真实备份,仍原样调用 `tfs update --skills-only --json`。
+    任一 outdated 项显式空 path、无法唯一匹配或计划 JSON 无效时必须停止(`update_plan_failed`),黑名单/越界 path
+    在备份校验阶段阻断(`backup_failed`),两者均阻断在正式 update 前且不得回退 `tfs installed --json` 全量枚举。
+    备份中途失败必须清理未完成目录,不得留下孤儿 `complete: false` 目录;`_prune_backups()` 同步清理超过锁过期阈值的残留未完成目录。
+    当日去重仅在当日干净成功(`last_success_local_day == local_day`)后生效;失败或 `completed_with_errors` 不阻断
+    同日后续定时重试,持久化 `last_error`/`last_error_detail`/`last_failed_at`(部分失败另附有界 `failed_skills`)并在
+    `status --json` 暴露;`rollback_failed` 同样更新 `last_error`/`last_error_detail`/`last_failed_at` 避免旧错误遮蔽新回滚失败;
+    `already_attempted_today`/`busy`/`disabled` 不覆写持久化错误,干净成功后清除全部错误字段。
     scope、runtime、版本、hash、本地修改、远端状态与更新资格均由 tfs 决定,runner 不得复制或二次裁决。
-    备份默认保留 `~/.tranfu/skill-backups/` 下最近 3 个完整 run,rollback 只能由用户显式触发。
+    备份默认保留 `~/.tranfu/skill-backups/` 下最近 3 个完整 run,rollback 只能由用户显式触发且强制校验备份项路径为
+    `items/\d{4}`。路径校验必须拒绝内部目录(`~/.tranfu`、`~/.tfs`)、系统根目录与非法 `name`。
     macOS 使用 managed LaunchAgent,Linux 使用 managed systemd user timer;同一 OS 用户最多一个任务。
     新安装默认启用,以 `TF_SKILL_AUTO_UPDATE=0` 重跑安装器或传 `--no-auto-update-skills` 可关闭;旧客户端通过一次 Hook 下载
     新 runner/selfupdate,下一次 Hook 在远端节流前 ensure schedule。任何 tfs/plan/备份/update/schedule
@@ -145,8 +155,13 @@
   且不发起新的 manifest 网络请求。
 - fake tfs 观察到 runner 先调用 `update --skills-only --check-only --json`,只备份 `outdated.path` 后才调用一次
   `update --skills-only --json`;计划混合 scope/runtime 时 runner 不自行筛选,update argv 不含其它业务参数。
-- check-only 计划不含 Documents project 或将其标为非 outdated → runner 不访问该路径;outdated 缺 path →
-  `update_plan_failed`,正式 update 未调用。
+- check-only 计划不含 Documents project 或将其标为非 outdated → runner 不访问该路径;旧版 tfs 省略 `path` 时只读本地
+  `~/.tfs/installed.json` 按 `(name, runtime, scope)` 唯一匹配,不调用 `tfs installed --json`,不访问无关 project 路径;
+  registry 缺失/损坏/歧义或显式空 `path` → `update_plan_failed`,正式 update 未调用。
+- 当日首次运行失败或 `completed_with_errors` → 持久化 `last_error`、`last_error_detail`、`last_failed_at`(部分失败含 `failed_skills`)且不写 `last_success_local_day`,
+  同日后续定时调度自动重试;`busy`/`disabled`/`already_attempted_today` 不覆写持久化错误;`rollback_failed` 更新 `last_error` 与 `last_error_detail`;干净成功后清除错误字段并
+  开启当日去重;`status --json` 暴露 `last_error`、`last_error_detail`、`last_failed_at` 与 `failed_skills`。
+- `outdated` 计划为空时的 `noop` 运行不创建空备份目录、不淘汰既有真实备份 run,仍原样执行 `tfs update --skills-only --json`。
 - 任一现有目标备份失败 → update 未调用;update 成功/失败/坏 JSON/超时后 backup run 均保留且不自动 rollback。
 - 创建第 4 个完整 backup run → 只删除最旧 managed run;显式 rollback 可恢复选定 run 的目标和 tfs registry。
 - 两次安装或两个 runtime 先后接入 → macOS 只有一个 managed LaunchAgent,Linux 只有一组 managed user units;
