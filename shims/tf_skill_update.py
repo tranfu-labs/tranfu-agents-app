@@ -290,11 +290,13 @@ def _extract_json_error(text):
         if isinstance(obj, dict):
             err = obj.get("error")
             msg = obj.get("message")
+            err_text = err.strip() if isinstance(err, str) else ""
+            msg_text = msg.strip() if isinstance(msg, str) else ""
             parts = []
-            if isinstance(err, str) and err.strip():
-                parts.append(err.strip())
-            if isinstance(msg, str) and msg.strip() and msg.strip() != (err or "").strip():
-                parts.append(msg.strip())
+            if err_text:
+                parts.append(err_text)
+            if msg_text and msg_text != err_text:
+                parts.append(msg_text)
             if parts:
                 return _safe_error(": ".join(parts))
     return ""
@@ -838,7 +840,14 @@ def rollback(run_id=""):
                 except Exception:
                     pass
         now = _utc_now().isoformat()
-        return _state("rollback_completed", last_rollback_at=now, rollback_run=run_id)
+        prev = _read_json(STATE_PATH) or {}
+        clear_rollback_err = prev.get("last_error") == "rollback_failed"
+        return _state(
+            "rollback_completed",
+            clear_error=clear_rollback_err,
+            last_rollback_at=now,
+            rollback_run=run_id,
+        )
     except Exception as exc:
         for target, current, existed in reversed(applied):
             try:

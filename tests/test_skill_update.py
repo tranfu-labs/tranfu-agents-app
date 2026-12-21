@@ -872,6 +872,52 @@ def test_rollback_failed_updates_last_error_over_prior_update_failure(tmp_path, 
     assert st["last_error_detail"] == "backup_not_found"
     assert st["last_failed_at"] == rb["last_failed_at"]
 
+    # Subsequent successful rollback clears prior rollback_failed error
+    skill = tmp_path / "skills" / "alpha"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("v1", encoding="utf-8")
+    run_id, _ = updater._snapshot_plan(
+        [{"name": "alpha", "path": str(skill)}],
+        datetime(2026, 9, 18, 2, 0, tzinfo=timezone.utc),
+    )
+    (skill / "SKILL.md").write_text("v2", encoding="utf-8")
+    rb_ok = updater.rollback(run_id)
+    assert rb_ok["status"] == "rollback_completed"
+    st_ok = updater.schedule_status()
+    assert st_ok["last_result"] == "rollback_completed"
+    assert st_ok["last_error"] == ""
+    assert st_ok["last_error_detail"] == ""
+
+
+def test_non_string_json_error_field_does_not_crash_update_failure(tmp_path, monkeypatch):
+    _use_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(updater, "_resolve_tfs", lambda config=None: "/fake/tfs")
+
+    for payload in (
+        {"error": {"code": "E_NET"}, "message": "VPN unreachable"},
+        {"error": 500, "message": "upstream 500"},
+        {"error": True, "message": "boolean error"},
+    ):
+        assert updater._extract_json_error(json.dumps(payload)) == payload["message"]
+
+    def failing_update_exec(args, timeout=updater.COMMAND_TIMEOUT, env=None):
+        if "--check-only" in args:
+            return {"returncode": 0, "stdout": json.dumps({"skills": []}), "stderr": ""}
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": json.dumps({"error": {"code": "E_NET"}, "message": "VPN unreachable"}),
+        }
+
+    monkeypatch.setattr(updater, "_exec", failing_update_exec)
+    res = updater.run_update(now=datetime(2026, 9, 20, 1, 0, tzinfo=timezone.utc))
+    assert res["status"] == "failed"
+    assert res["last_error"] == "update_failed"
+    assert res["last_error_detail"] == "VPN unreachable"
+    st = updater.schedule_status()
+    assert st["last_error"] == "update_failed"
+    assert st["last_error_detail"] == "VPN unreachable"
+
 
 def test_failed_snapshot_cleans_up_incomplete_dir_and_prune_removes_stale_orphans(
     tmp_path, monkeypatch
