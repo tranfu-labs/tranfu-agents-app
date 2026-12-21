@@ -2,8 +2,10 @@
 """Schedule, back up, run, and roll back tfs skill updates.
 
 This shim deliberately treats tfs as the sole authority for update semantics.
-It snapshots ``outdated`` paths returned by the tfs update check-only plan,
-then invokes ``tfs update --skills-only --json`` without adding scope policy.
+It snapshots ``outdated`` paths returned by the tfs update check-only plan
+(falling back to exact local ``~/.tfs/installed.json`` matching for legacy
+``tfs <= 0.7.0`` plans without ``path``), then invokes
+``tfs update --skills-only --json`` without adding scope policy.
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +41,25 @@ PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
 SYSTEMD_SERVICE = SYSTEMD_USER_DIR / "tranfu-skill-update.service"
 SYSTEMD_TIMER = SYSTEMD_USER_DIR / "tranfu-skill-update.timer"
+
+
+BACKUP_ITEM_RE = re.compile(r"^items/\d{4}$")
+_STICKY_STATE_KEYS = (
+    "last_attempt_at",
+    "last_attempt_local_day",
+    "last_success_at",
+    "last_success_local_day",
+    "last_error",
+    "last_error_detail",
+    "last_failed_at",
+    "failed_skills",
+    "backup_run",
+    "last_rollback_at",
+    "rollback_run",
+)
+MAX_FAILED_SKILLS = 10
+_FORBIDDEN_ROOTS = ("/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc")
+_VAR_ALLOWED_SUBDIRS = ("/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp")
 
 
 def _utc_now():
@@ -106,7 +128,7 @@ def _safe_error(value):
     return text[:240]
 
 
-def _state(status, **extra):
+def _state(status, persist=True, clear_error=False, **extra):
     previous = _read_json(STATE_PATH) or {}
     payload = {
         "schema": SCHEMA,
@@ -114,15 +136,24 @@ def _state(status, **extra):
         "status": status,
         "scheduler": _scheduler_name(),
     }
-    for key in ("last_attempt_at", "last_attempt_local_day", "last_success_at",
-                "backup_run", "last_rollback_at", "rollback_run"):
+    for key in _STICKY_STATE_KEYS:
         if key in previous:
             payload[key] = previous[key]
+    if "last_error" not in payload and previous.get("error"):
+        payload["last_error"] = previous["error"]
+    if clear_error:
+        payload.pop("last_error", None)
+        payload.pop("last_error_detail", None)
+        payload.pop("last_failed_at", None)
+        payload.pop("failed_skills", None)
+    elif "last_error" in extra and "failed_skills" not in extra:
+        payload.pop("failed_skills", None)
     payload.update(extra)
-    try:
-        _write_json_atomic(STATE_PATH, payload)
-    except Exception:
-        pass
+    if persist:
+        try:
+            _write_json_atomic(STATE_PATH, payload)
+        except Exception:
+            pass
     return payload
 
 
@@ -230,6 +261,64 @@ def _resolve_tfs(config=None):
     return ""
 
 
+class _PlanError(RuntimeError):
+    def __init__(self, detail):
+        super().__init__("update_plan_failed")
+        self.detail = _safe_error(detail)
+
+
+class _BackupError(RuntimeError):
+    def __init__(self, detail):
+        super().__init__("backup_failed")
+        self.detail = _safe_error(detail)
+
+
+def _extract_json_error(text):
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    candidates = [raw]
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            candidates.append(stripped)
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            msg = obj.get("message")
+            err_text = err.strip() if isinstance(err, str) else ""
+            msg_text = msg.strip() if isinstance(msg, str) else ""
+            parts = []
+            if err_text:
+                parts.append(err_text)
+            if msg_text and msg_text != err_text:
+                parts.append(msg_text)
+            if parts:
+                return _safe_error(": ".join(parts))
+    return ""
+
+
+def _tfs_error_detail(result, fallback=""):
+    rc = result.get("returncode")
+    stderr = (result.get("stderr") or "").strip()
+    stdout = (result.get("stdout") or "").strip()
+    if stderr == "command_timeout" or rc == 124:
+        return "command_timeout"
+    parsed = _extract_json_error(stderr) or _extract_json_error(stdout)
+    if parsed:
+        return parsed
+    if rc:
+        snippet = stderr or stdout
+        if snippet:
+            return _safe_error(f"exit={rc}: {snippet}")
+        return f"exit={rc}"
+    return _safe_error(fallback or stderr or "invalid_json")
+
+
 def _parse_json_result(result):
     if result.get("returncode") != 0:
         return None
@@ -240,22 +329,131 @@ def _parse_json_result(result):
         return None
 
 
+def _format_scope(raw):
+    try:
+        norm = _normalize_scope(raw)
+    except ValueError:
+        return ""
+    if norm is None:
+        return ""
+    kind, name = norm
+    return f"profile:{name}" if kind == "profile" else kind
+
+
+def _normalize_scope(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if raw == "user":
+            return ("user", "")
+        if raw == "project":
+            return ("project", "")
+        if raw.startswith("profile:"):
+            name = raw[len("profile:"):]
+            if name:
+                return ("profile", name)
+        raise ValueError("invalid_scope")
+    if isinstance(raw, dict):
+        kind = raw.get("kind")
+        if kind == "user":
+            return ("user", "")
+        if kind == "project":
+            return ("project", "")
+        if kind == "profile":
+            name = raw.get("name")
+            if isinstance(name, str) and name:
+                return ("profile", name)
+        raise ValueError("invalid_scope")
+    raise ValueError("invalid_scope")
+
+
+def _load_registry_entries():
+    if not TFS_REGISTRY.exists():
+        raise _PlanError("registry_missing")
+    data = _read_json(TFS_REGISTRY)
+    if not data or data.get("version") != 1 or not isinstance(data.get("entries"), list):
+        raise _PlanError("registry_invalid")
+    return data["entries"]
+
+
+def _resolve_legacy_plan_path(item, registry_entries):
+    name = item.get("name")
+    if not isinstance(name, str) or not name:
+        raise _PlanError("missing_skill_name")
+    if "runtime" in item:
+        runtime = item.get("runtime")
+        if not isinstance(runtime, str) or not runtime:
+            raise _PlanError(f"invalid_runtime:{name}")
+    else:
+        runtime = None
+
+    scope_absent = "scope" not in item or item.get("scope") is None
+    if scope_absent:
+        # tfs 0.5.0 omitted scope on check-only items and only scanned user scope.
+        # Match user scope while failing closed if any profile entry exists for the same key.
+        target_scope = ("user", "")
+    else:
+        try:
+            target_scope = _normalize_scope(item.get("scope"))
+        except ValueError as exc:
+            raise _PlanError(f"invalid_scope:{name}") from exc
+
+    matches = []
+    for entry in registry_entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("name") != name:
+            continue
+        if runtime is not None and entry.get("runtime") != runtime:
+            continue
+        try:
+            entry_scope = _normalize_scope(entry.get("scope"))
+        except ValueError as exc:
+            raise _PlanError("registry_invalid") from exc
+        if scope_absent and entry_scope is not None and entry_scope[0] == "profile":
+            raise _PlanError(f"registry_ambiguous:{name}")
+        if entry_scope != target_scope:
+            continue
+        entry_path = entry.get("path")
+        if not isinstance(entry_path, str) or not entry_path:
+            raise _PlanError("registry_invalid")
+        matches.append(entry_path)
+
+    if len(matches) == 0:
+        raise _PlanError(f"registry_no_match:{name}")
+    if len(matches) > 1:
+        raise _PlanError(f"registry_ambiguous:{name}")
+    return matches[0]
+
+
 def _update_plan(tfs_bin):
     result = _tfs_exec(
         tfs_bin, ["update", "--skills-only", "--check-only", "--json"], timeout=60,
     )
+    if result.get("returncode") != 0:
+        raise _PlanError(_tfs_error_detail(result))
     data = _parse_json_result(result)
-    items = data.get("skills") if data else None
+    if data is None:
+        raise _PlanError(_tfs_error_detail(result, "invalid_json"))
+    items = data.get("skills")
     if not isinstance(items, list):
-        raise RuntimeError("update_plan_failed")
+        raise _PlanError("invalid_plan_skills")
     planned = []
+    registry_entries = None
     for item in items:
         if not isinstance(item, dict) or item.get("status") != "outdated":
             continue
         name = item.get("name")
-        path = item.get("path")
-        if not isinstance(name, str) or not name or not isinstance(path, str) or not path:
-            raise RuntimeError("update_plan_failed")
+        if not isinstance(name, str) or not name:
+            raise _PlanError("missing_skill_name")
+        if "path" in item:
+            path = item.get("path")
+            if not isinstance(path, str) or not path:
+                raise _PlanError("explicit_empty_path")
+        else:
+            if registry_entries is None:
+                registry_entries = _load_registry_entries()
+            path = _resolve_legacy_plan_path(item, registry_entries)
         planned.append({"name": name, "path": path})
     return planned
 
@@ -270,19 +468,43 @@ def _run_id(now):
     return candidate
 
 
+def _is_same_or_child(path, parent):
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def _validate_plan_path(item, require_exists=True):
     name = item.get("name") if isinstance(item, dict) else None
     raw = item.get("path") if isinstance(item, dict) else None
     if not isinstance(name, str) or not name or not isinstance(raw, str) or not raw:
         raise ValueError("invalid_plan_item")
+    if name in {".", ".."} or "/" in name or "\\" in name:
+        raise ValueError("invalid_plan_name")
     path = Path(raw).expanduser()
     if not path.is_absolute():
         raise ValueError("path_not_absolute")
     if path.is_symlink():
         raise ValueError("target_is_symlink")
     resolved = path.resolve(strict=False)
-    if resolved in (Path("/"), Path.home().resolve()):
+    home = Path.home().resolve(strict=False)
+    if resolved in (Path("/").resolve(strict=False), home, home.parent):
         raise ValueError("broad_target")
+    for internal in (BACKUP_ROOT, TRANFU_HOME, TFS_HOME):
+        if _is_same_or_child(resolved, internal.resolve(strict=False)):
+            raise ValueError("forbidden_target")
+    for root in _FORBIDDEN_ROOTS:
+        if _is_same_or_child(resolved, Path(root).resolve(strict=False)):
+            raise ValueError("forbidden_target")
+    for var_root in ("/var", "/private/var"):
+        if _is_same_or_child(resolved, Path(var_root).resolve(strict=False)):
+            if not any(
+                _is_same_or_child(resolved, Path(ok).resolve(strict=False))
+                for ok in _VAR_ALLOWED_SUBDIRS
+            ):
+                raise ValueError("forbidden_target")
     if resolved.name != name:
         raise ValueError("name_path_mismatch")
     if require_exists:
@@ -336,12 +558,9 @@ def _snapshot_plan(items, now=None):
         _write_json_atomic(run_dir / "manifest.json", manifest)
         return run_id, run_dir
     except Exception as exc:
-        manifest["error"] = _safe_error(type(exc).__name__ + ":" + str(exc))
-        try:
-            _write_json_atomic(run_dir / "manifest.json", manifest)
-        except Exception:
-            pass
-        raise RuntimeError("backup_failed") from exc
+        detail = _safe_error(type(exc).__name__ + ":" + str(exc))
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise _BackupError(detail) from exc
 
 
 def _complete_runs():
@@ -360,13 +579,71 @@ def _complete_runs():
     return runs
 
 
-def _prune_backups(keep=KEEP_BACKUPS):
+def _prune_backups(keep=KEEP_BACKUPS, now_ts=None):
     for path, _manifest in _complete_runs()[max(0, int(keep)):]:
         try:
             if path.parent.resolve() == BACKUP_ROOT.resolve() and not path.is_symlink():
                 shutil.rmtree(path)
         except Exception:
             pass
+    cutoff = (time.time() if now_ts is None else float(now_ts)) - LOCK_STALE_SECONDS
+    try:
+        root_resolved = BACKUP_ROOT.resolve()
+        children = list(BACKUP_ROOT.iterdir())
+    except Exception:
+        return
+    for child in children:
+        try:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.parent.resolve() != root_resolved:
+                continue
+            manifest = _read_json(child / "manifest.json")
+            is_complete = (
+                isinstance(manifest, dict)
+                and manifest.get("schema") == SCHEMA
+                and manifest.get("complete") is True
+                and manifest.get("run_id") == child.name
+            )
+            if not is_complete and child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _extract_failed_skills(data, limit=MAX_FAILED_SKILLS):
+    skills = data.get("skills") if isinstance(data, dict) else None
+    if not isinstance(skills, list):
+        return []
+    failed = []
+    for item in skills:
+        if not isinstance(item, dict) or item.get("status") != "failed":
+            continue
+        name = str(item.get("name") or "")
+        runtime = str(item.get("runtime") or "")
+        scope = _format_scope(item.get("scope"))
+        raw_err = item.get("error") or item.get("message") or item.get("reason") or ""
+        failed.append({
+            "name": name,
+            "runtime": runtime,
+            "scope": scope,
+            "error": _safe_error(raw_err),
+        })
+        if len(failed) >= limit:
+            break
+    return failed
+
+
+def _summarize_failed_skills(failed_skills):
+    parts = []
+    for item in failed_skills:
+        label = item.get("name") or "unknown"
+        if item.get("runtime"):
+            label = f"{label}({item['runtime']})"
+        if item.get("error"):
+            label = f"{label}: {item['error']}"
+        parts.append(label)
+    return _safe_error("failed: " + "; ".join(parts)) if parts else "partial_update_failed"
 
 
 def _summarize_update(data):
@@ -382,46 +659,96 @@ def _summarize_update(data):
     return {"updated": updated, "failed": failed, "total": len(skills)}
 
 
+def _succeeded_today(previous, local_day):
+    if previous.get("last_success_local_day") == local_day:
+        return True
+    if (
+        "last_success_local_day" not in previous
+        and previous.get("last_attempt_local_day") == local_day
+        and previous.get("status") in {"updated", "noop"}
+        and not previous.get("error")
+        and not previous.get("last_error")
+    ):
+        return True
+    return False
+
+
 def run_update(force=False, now=None):
     now = now or _utc_now()
     config = _load_config()
     if not config.get("enabled"):
-        return _state("disabled")
+        return _state("disabled", persist=False)
     local_day = now.astimezone().date().isoformat()
     previous = _read_json(STATE_PATH) or {}
-    if not force and previous.get("last_attempt_local_day") == local_day:
-        return _state("noop", reason="already_attempted_today")
+    if not force and _succeeded_today(previous, local_day):
+        return _state("noop", persist=False, reason="already_attempted_today")
     fd = _acquire_lock()
     if fd is None:
-        return _state("busy", reason="runner_locked")
+        return _state("busy", persist=False, reason="runner_locked")
     attempted = {"last_attempt_at": now.isoformat(), "last_attempt_local_day": local_day}
     try:
         tfs_bin = _resolve_tfs(config)
         if not tfs_bin:
-            return _state("failed", error="tfs_not_found", **attempted)
+            return _state("failed", error="tfs_not_found",
+                          last_error="tfs_not_found",
+                          last_error_detail="tfs binary not found",
+                          last_failed_at=now.isoformat(),
+                          **attempted)
         if config.get("tfs_path") != tfs_bin:
             config["tfs_path"] = tfs_bin
             _save_config(config)
         try:
             items = _update_plan(tfs_bin)
-        except Exception:
-            return _state("failed", error="update_plan_failed", **attempted)
-        try:
-            run_id, _run_dir = _snapshot_plan(items, now)
-        except Exception:
-            return _state("failed", error="backup_failed", **attempted)
+        except Exception as exc:
+            detail = getattr(exc, "detail", "") or _safe_error(exc)
+            return _state("failed", error="update_plan_failed",
+                          last_error="update_plan_failed",
+                          last_error_detail=_safe_error(detail),
+                          last_failed_at=now.isoformat(),
+                          **attempted)
+        run_id = ""
+        if items:
+            try:
+                run_id, _run_dir = _snapshot_plan(items, now)
+            except Exception as exc:
+                detail = getattr(exc, "detail", "") or _safe_error(exc)
+                return _state("failed", error="backup_failed",
+                              last_error="backup_failed",
+                              last_error_detail=_safe_error(detail),
+                              last_failed_at=now.isoformat(),
+                              **attempted)
         result = _tfs_exec(tfs_bin, ["update", "--skills-only", "--json"])
         data = _parse_json_result(result)
+        backup_extra = {"backup_run": run_id} if run_id else {}
         if data is None:
             error = "update_failed" if result.get("returncode") else "update_bad_json"
-            payload = _state("failed", error=error, backup_run=run_id, **attempted)
+            detail = _tfs_error_detail(result, "invalid_json" if error == "update_bad_json" else "")
+            payload = _state("failed", error=error,
+                             last_error=error,
+                             last_error_detail=detail,
+                             last_failed_at=now.isoformat(),
+                             **backup_extra, **attempted)
         else:
             summary = _summarize_update(data)
-            status = "completed_with_errors" if summary["failed"] else (
-                "updated" if summary["updated"] else "noop")
-            payload = _state(status, backup_run=run_id, tfs_summary=summary,
-                             last_success_at=now.isoformat(), **attempted)
-        _prune_backups()
+            if summary["failed"]:
+                failed_skills = _extract_failed_skills(data)
+                payload = _state("completed_with_errors",
+                                 error="partial_update_failed",
+                                 last_error="partial_update_failed",
+                                 last_error_detail=_summarize_failed_skills(failed_skills),
+                                 last_failed_at=now.isoformat(),
+                                 failed_skills=failed_skills,
+                                 tfs_summary=summary,
+                                 **backup_extra, **attempted)
+            else:
+                status = "updated" if summary["updated"] else "noop"
+                payload = _state(status, clear_error=True,
+                                 tfs_summary=summary,
+                                 last_success_at=now.isoformat(),
+                                 last_success_local_day=local_day,
+                                 **backup_extra, **attempted)
+        if run_id:
+            _prune_backups()
         return payload
     finally:
         _release_lock(fd)
@@ -445,23 +772,39 @@ def rollback(run_id=""):
     if not run_id:
         runs = _complete_runs()
         if not runs:
-            return _state("rollback_failed", error="backup_not_found")
+            return _state("rollback_failed", error="backup_not_found",
+                          last_error="rollback_failed",
+                          last_error_detail="backup_not_found",
+                          last_failed_at=_utc_now().isoformat())
         run_id = runs[0][0].name
     try:
         run_dir, manifest = _safe_run(run_id)
     except Exception as exc:
-        return _state("rollback_failed", error=_safe_error(exc))
+        detail = _safe_error(exc)
+        return _state("rollback_failed", error=detail,
+                      last_error="rollback_failed",
+                      last_error_detail=detail,
+                      last_failed_at=_utc_now().isoformat())
     fd = _acquire_lock()
     if fd is None:
-        return _state("busy", reason="runner_locked")
+        return _state("busy", persist=False, reason="runner_locked")
     staged = []
     applied = []
     try:
-        for index, item in enumerate(manifest.get("items", []), start=1):
-            if item.get("status") != "copied":
+        manifest_items = manifest.get("items")
+        if not isinstance(manifest_items, list):
+            raise ValueError("backup_manifest_invalid")
+        for index, item in enumerate(manifest_items, start=1):
+            if not isinstance(item, dict) or item.get("status") != "copied":
                 continue
             target = _validate_plan_path(item, require_exists=False)
-            backup = (run_dir / str(item.get("backup", ""))).resolve()
+            backup_rel = item.get("backup")
+            if not isinstance(backup_rel, str) or not BACKUP_ITEM_RE.fullmatch(backup_rel):
+                raise ValueError("backup_item_invalid")
+            backup_raw = run_dir / backup_rel
+            if backup_raw.is_symlink():
+                raise ValueError("backup_item_invalid")
+            backup = backup_raw.resolve()
             if not str(backup).startswith(str(run_dir.resolve()) + os.sep) or not backup.is_dir():
                 raise ValueError("backup_item_invalid")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -497,7 +840,14 @@ def rollback(run_id=""):
                 except Exception:
                     pass
         now = _utc_now().isoformat()
-        return _state("rollback_completed", last_rollback_at=now, rollback_run=run_id)
+        prev = _read_json(STATE_PATH) or {}
+        clear_rollback_err = prev.get("last_error") == "rollback_failed"
+        return _state(
+            "rollback_completed",
+            clear_error=clear_rollback_err,
+            last_rollback_at=now,
+            rollback_run=run_id,
+        )
     except Exception as exc:
         for target, current, existed in reversed(applied):
             try:
@@ -507,7 +857,11 @@ def rollback(run_id=""):
                     os.replace(str(current), str(target))
             except Exception:
                 pass
-        return _state("rollback_failed", error=_safe_error(type(exc).__name__ + ":" + str(exc)),
+        detail = _safe_error(type(exc).__name__ + ":" + str(exc))
+        return _state("rollback_failed", error=detail,
+                      last_error="rollback_failed",
+                      last_error_detail=detail,
+                      last_failed_at=_utc_now().isoformat(),
                       rollback_run=run_id)
     finally:
         for _target, stage, _index in staged:
@@ -690,6 +1044,8 @@ def schedule_status():
     elif sys.platform.startswith("linux"):
         installed = SYSTEMD_TIMER.is_file() and SYSTEMD_SERVICE.is_file()
     state = _read_json(STATE_PATH) or {}
+    raw_failed = state.get("failed_skills")
+    failed_skills = raw_failed if isinstance(raw_failed, list) else []
     return {
         "status": "installed" if installed else "not_installed",
         "enabled": bool(config.get("enabled")),
@@ -698,6 +1054,10 @@ def schedule_status():
         "last_attempt_at": state.get("last_attempt_at", ""),
         "last_success_at": state.get("last_success_at", ""),
         "last_result": state.get("status", "never"),
+        "last_error": state.get("last_error") or state.get("error") or "",
+        "last_error_detail": state.get("last_error_detail", ""),
+        "last_failed_at": state.get("last_failed_at", ""),
+        "failed_skills": failed_skills,
         "backup_run": state.get("backup_run", ""),
     }
 

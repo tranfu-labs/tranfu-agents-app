@@ -152,10 +152,11 @@ sticky 保存,后续不带这字段的心跳不会清掉它。
 
 新版 shim 包含 `tf_skill_update.py`,默认维护一个用户级每日任务。每轮顺序固定为:
 
-1. `tfs update --skills-only --check-only --json` 获取本轮 `outdated.path`;
-2. 只把这些目标和 `~/.tfs/installed.json` 备份到 `~/.tranfu/skill-backups/<run-id>/`;
+1. `tfs update --skills-only --check-only --json` 获取本轮 `outdated.path`(旧版 `tfs <= 0.7.0` 未输出 `path` 时,
+   仅只读匹配本地 `~/.tfs/installed.json` 中唯一对应项,不扫描无关 project 目录);
+2. 若本轮有待更新项,只把这些目标和 `~/.tfs/installed.json` 备份到 `~/.tranfu/skill-backups/<run-id>/`(无待更新项时不建空备份、不淘汰旧备份);
 3. 只执行 `tfs update --skills-only --json`;
-4. 保存最近结果,保留最近 3 个完整备份。
+4. 保存最近结果,保留最近 3 个完整真实备份。仅当日干净成功后去重;失败或部分失败会在当天后续调度自动重试,并通过 `status --json` 的 `last_error`/`last_failed_at` 暴露诊断。
 
 scope、runtime、版本、hash、本地修改和更新资格都由 tfs 负责,runner 不复制这些规则。更新结果不进入
 Agent 遥测或看板。常用命令:

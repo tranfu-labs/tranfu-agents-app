@@ -78,8 +78,10 @@ agent 机器                         中心服务器(单容器)                 
     best-effort 读取 `display_name/display_name_zh`;
   - `tf_selfupdate.py` 在会话开始后台检查 `/shims/manifest`,经 staging + sha256 + py_compile 后原子更新本地 shim,
     并在版本一致但文件缺失/哈希不符时补齐目标文件;
-  - `tf_skill_update.py` 维护用户级每日调度,从 tfs update check-only 计划获取 `outdated.path` 并在更新前备份,
-    随后原样调用 `tfs update --skills-only --json`;scope/hash/更新资格全部归 tfs,runner 只保存有界状态并提供显式整轮回滚;
+  - `tf_skill_update.py` 维护用户级每日调度,优先从 tfs update check-only 计划获取 `outdated.path`(旧版 `tfs <= 0.7.0`
+    缺 `path` 时只读本地 `~/.tfs/installed.json` 严格唯一匹配,绝不调用 `tfs installed --json` 或访问无关 project 路径)并在更新前备份,
+    空计划不创建空备份也不淘汰既有真实备份,随后原样调用 `tfs update --skills-only --json`;仅当日干净成功去重,失败允许同日重试并在
+    `status --json` 暴露 `last_error`/`last_failed_at`;scope/hash/更新资格全部归 tfs,runner 只保存有界状态并提供显式整轮回滚;
     tfs 子进程 PATH 仅前置其入口 bin 目录以解析 NVM 等同目录 node,不得加载用户 shell rc;
   - `tf_report.py` 组装并 POST 事件(可带 `--profile`;可选 `--skill` 上报本会话使用过的 Skill 名;
     OpenClaw 插件可带 `skill_mode=equipped` 上报装备态);
