@@ -28,8 +28,10 @@ function pct(value?: number) {
 
 function Delta({ current, previous, pct, snapshot, t }: { current?: number; previous?: number; pct?: boolean; snapshot?: boolean; t: (key: string) => string }) {
   if (snapshot) return <span className="delta snapshot">{t('snapshot')}</span>
-  const safeCurrent = current !== undefined && current !== null && Number.isFinite(Number(current)) ? Number(current) : 0
-  const safePrevious = previous !== undefined && previous !== null && Number.isFinite(Number(previous)) ? Number(previous) : 0
+  if (current == null || previous == null) return <span className="delta">—</span>
+  const safeCurrent = Number(current)
+  const safePrevious = Number(previous)
+  if (!Number.isFinite(safeCurrent) || !Number.isFinite(safePrevious)) return <span className="delta">—</span>
   if (pct) return <span className="delta">{formatDeltaPoints(deltaPoints(safeCurrent, safePrevious))}</span>
   const ratio = deltaRatio(safeCurrent, safePrevious)
   return <span className="delta">{formatDelta(ratio)}</span>
@@ -88,18 +90,17 @@ export function KpiStrip({ data, view = 'skill', t }: { data: SkillsOverview | n
   }
   const period = data?.period_comparison
   const catalogCount = data?.funnel?.catalog?.length || 0
-  const usedCompany = period?.current_company_skill_count !== undefined
-    ? period.current_company_skill_count
-    : (data?.funnel?.used_30d?.length || 0)
-  const previousCompany = period?.previous_company_skill_count || 0
+  const usedCompany = period?.current_company_skill_count ?? data?.funnel?.used_30d?.length ?? 0
+  const previousCompany = period?.previous_company_skill_count
   const installed = data?.funnel?.installed?.length || 0
   const idle = data?.governance?.idle_installed?.count ?? data?.funnel?.idle?.length ?? 0
   const currentSessions = period?.current_sessions ?? data?.table?.reduce((sum, row) => sum + Number(row.sessions_window ?? row.sessions_30d ?? 0), 0) ?? 0
-  const previousSessions = period?.previous_sessions ?? 0
-  const top3Share = period?.current_top3_share ?? 0
+  const previousSessions = period?.previous_sessions
+  const currentUntrackedShare = period?.current_untracked_share ?? data?.governance?.untracked_usage?.ratio
+  const top3Share = period?.current_top3_share
   const idleRatio = installed ? idle / installed : 0
   const coverage = catalogCount ? usedCompany / catalogCount : 0
-  const previousCoverage = catalogCount ? previousCompany / catalogCount : 0
+  const previousCoverage = catalogCount && previousCompany != null ? previousCompany / catalogCount : undefined
   const topRows = (data?.table || []).slice().sort((a, b) => Number(b.sessions_window ?? b.sessions_30d ?? 0) - Number(a.sessions_window ?? a.sessions_30d ?? 0))
   const topNames = topRows.slice(0, 3).map((row) => row.name)
   const untrackedNames = (data?.governance?.untracked_usage?.top || []).slice(0, 2).map((row) => row.name)
@@ -113,7 +114,7 @@ export function KpiStrip({ data, view = 'skill', t }: { data: SkillsOverview | n
     { label: t('kpiCoverage'), value: `${usedCompany}/${catalogCount}`, current: coverage, previous: previousCoverage, kind: 'coverage', names: companyNames, pct: true },
     { label: t('kpiActiveOperators'), value: n(period?.current_operators), current: period?.current_operators, previous: period?.previous_operators, kind: 'operators', names: operatorNames },
     { label: t('kpiPublishedSkills'), value: n(period?.current_published_skill_count), current: period?.current_published_skill_count, previous: period?.previous_published_skill_count, kind: 'total', to: publishedSkillsPath(location.search), names: publishedNames, detail: `${n(period?.current_published_skill_count)} ${t('skillsUnit')}` },
-    { label: t('kpiUntrackedShare'), value: pct(period?.current_untracked_share ?? data?.governance?.untracked_usage?.ratio), current: period?.current_untracked_share, previous: period?.previous_untracked_share, kind: 'untracked', names: untrackedNames, pct: true },
+    { label: t('kpiUntrackedShare'), value: pct(currentUntrackedShare), current: currentUntrackedShare, previous: period?.previous_untracked_share, kind: 'untracked', names: untrackedNames, pct: true },
     { label: t('kpiIdleSkills'), value: n(idle), current: 0, previous: 0, kind: 'idle', names: idleNames, snapshot: true },
     { label: t('kpiUnusedRatio'), value: pct(idleRatio), current: 0, previous: 0, kind: 'unused_ratio', names: idleNames, snapshot: true },
     { label: t('kpiTop3Share'), value: pct(top3Share), current: top3Share, previous: period?.previous_top3_share, kind: 'top3', names: topNames, pct: true },

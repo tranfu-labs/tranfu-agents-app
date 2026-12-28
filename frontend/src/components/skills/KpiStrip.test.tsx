@@ -91,6 +91,42 @@ test('KpiStrip uses 0 from current_company_skill_count when defined and avoids N
   assert.equal(markup.includes('NaN'), false)
 })
 
+test('KpiStrip renders dash instead of +∞% or synthetic pp when previous baseline is missing', () => {
+  const t = makeT('zh')
+  const partialData: SkillsOverview = {
+    days: 7,
+    today: '2026-07-07',
+    daily: [],
+    table: [{ name: 's1', sessions_7d: 5, sessions_30d: 5, sessions_window: 5, sessions_total: 5, users_30d: 1 }],
+    funnel: {
+      available: true,
+      catalog: [{ name: 'a' }, { name: 'b' }],
+      used_30d: [{ name: 'a' }],
+    },
+    governance: {
+      untracked_usage: { used_sessions: 3, total_sessions: 5, skill_count: 1, ratio: 0.6, top: [] },
+    },
+    period_comparison: {
+      current_operators: 4,
+      current_top3_share: 0.5,
+      previous_untracked_share: 0.4,
+    },
+  }
+
+  const markup = renderToStaticMarkup(
+    <MemoryRouter initialEntries={['/skills?w=7d']}>
+      <KpiStrip data={partialData} view="skill" t={t} />
+    </MemoryRouter>,
+  )
+
+  // Missing previous baselines render '—' instead of '+∞%' or fake '+50.0pp'
+  assert.equal(markup.includes('+∞%'), false)
+  assert.equal(markup.includes('+50.0pp'), false)
+  assert.match(markup, /<span class="delta">—<\/span>/)
+  // Untracked share falls back to governance ratio (0.6) vs previous (0.4) -> +20.0pp
+  assert.match(markup, /<span class="delta">\+20\.0pp<\/span>/)
+})
+
 test('HealthBar formats percentages with one decimal place to match KpiStrip', () => {
   const t = makeT('zh')
   const data: SkillsOverview = {
