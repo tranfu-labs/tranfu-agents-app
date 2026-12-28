@@ -88,7 +88,7 @@ _AGY_SKILL_PATH_RE = re.compile(
     rf")(?=$|[\s\"'`<>|;&),:])"
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_REDIR_OP_RE = re.compile(r"^(?:\d+|&)?>>?\|?$")
+_REDIR_OP_RE = re.compile(r"^(?:\d+)?(?:>>?\|?|>&)$|^&>>?\|?$")
 # Self-update checks piggy-back on these hook events. SessionStart is the
 # canonical trigger; UserPromptSubmit / Stop / SessionEnd are added so that
 # *long* sessions (which never see a fresh SessionStart) still get a chance
@@ -186,7 +186,10 @@ def _antigravity_skill_from_exact_path(path, cwd=""):
     if not dir_name or dir_name in (".", "..", ".archive"):
         return ""
     norm_check = p.replace("\\", "/")
-    if "/.archive/" in norm_check or norm_check.startswith(".archive/") or "/builtin/skills/" in norm_check:
+    if (".." in norm_check.split("/")
+            or "/.archive/" in norm_check
+            or norm_check.startswith(".archive/")
+            or "/builtin/skills/" in norm_check):
         return ""
     return _frontmatter_skill_name(p, cwd=cwd) or dir_name[:_AGY_MAX_SKILL_NAME]
 
@@ -207,7 +210,10 @@ def _antigravity_skills_from_text(text, *, exact_path=None, cwd="", reject_after
         if not dir_name or dir_name in (".", "..", ".archive"):
             continue
         norm_check = full.replace("\\", "/")
-        if "/.archive/" in norm_check or norm_check.startswith(".archive/") or "/builtin/skills/" in norm_check:
+        if (".." in norm_check.split("/")
+                or "/.archive/" in norm_check
+                or norm_check.startswith(".archive/")
+                or "/builtin/skills/" in norm_check):
             continue
         slug = _frontmatter_skill_name(full, cwd=cwd) or dir_name[:_AGY_MAX_SKILL_NAME]
         if slug and slug not in seen:
@@ -411,8 +417,13 @@ def _is_antigravity_payload(d):
 
 
 def _event_name(d):
-    return (d.get("hook_event_name") or d.get("hookEventName")
-            or d.get("event") or d.get("type") or "")
+    if not isinstance(d, dict):
+        return ""
+    for key in ("hook_event_name", "hookEventName", "event", "type"):
+        val = d.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
 
 
 def _session_id(d):
@@ -830,32 +841,43 @@ def main():
         _spawn_selfupdate(d)
     except Exception:
         pass  # self-update must never break the session
-    ev = _event_name(d) if isinstance(d, dict) else ""
-    tool = _tool_name(d) if isinstance(d, dict) else ""
-    agy_skills = _antigravity_skills(d, ev, tool) if ev in MAP else []
-    rargs = resolve(d, _agy_skills=agy_skills)
-    if rargs is not None:
-        sid = _session_id(d)
-        hb_mode = _heartbeat_mode(d)
-        if hb_mode == "stop":
-            _heartbeat_action("stop", d)
-        _run_report(rargs,
-                    ev=ev,
-                    tool=tool,
-                    sid=sid,
-                    skill=_skill_name(d, ev, tool, agy_skills=agy_skills))
-        if hb_mode == "start":
-            _heartbeat_action("start", d)
-        extra_agy_skills = agy_skills[1:]
-        if extra_agy_skills:
-            parent = _parent_session_id(d, sid)
-            for nm in extra_agy_skills:
-                extra_args = ["--status", "running", "--step", f"skill: {nm}", "--skill", nm]
-                if sid:
-                    extra_args += ["--session", str(sid)]
-                if parent:
-                    extra_args += ["--parent", str(parent)]
-                _run_report(extra_args, ev=ev, tool=tool, sid=sid, skill=nm)
+    try:
+        ev = _event_name(d) if isinstance(d, dict) else ""
+        tool = _tool_name(d) if isinstance(d, dict) else ""
+        agy_skills = _antigravity_skills(d, ev, tool) if ev in MAP else []
+        rargs = resolve(d, _agy_skills=agy_skills)
+        if rargs is not None:
+            sid = _session_id(d)
+            hb_mode = _heartbeat_mode(d)
+            if hb_mode == "stop":
+                _heartbeat_action("stop", d)
+            _run_report(rargs,
+                        ev=ev,
+                        tool=tool,
+                        sid=sid,
+                        skill=_skill_name(d, ev, tool, agy_skills=agy_skills))
+            if hb_mode == "start":
+                _heartbeat_action("start", d)
+            extra_agy_skills = agy_skills[1:]
+            if extra_agy_skills:
+                # Reuse the main event's --status/--step so server ingest records
+                # skill_uses idempotently while hitting same_state dedup (no extra
+                # events row or pod_step overwrite).
+                base_args = []
+                i = 0
+                while i < len(rargs):
+                    if rargs[i] == "--profile":
+                        i += 1
+                    elif rargs[i] == "--skill":
+                        i += 2
+                    else:
+                        base_args.append(rargs[i])
+                        i += 1
+                for nm in extra_agy_skills:
+                    _run_report(base_args + ["--skill", nm],
+                                ev=ev, tool=tool, sid=sid, skill=nm)
+    except Exception:
+        pass  # telemetry must never crash or block the host agent
     try:
         scan_codex_skills(d)
     except Exception:

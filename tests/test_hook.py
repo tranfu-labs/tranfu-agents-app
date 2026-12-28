@@ -1038,6 +1038,27 @@ def test_antigravity_main_run_command_multiple_skills_reports_all_and_emits_prot
         "conversationId": "conv-nonread-16",
         "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a & rm ~/.agents/skills/foo/SKILL.md"}},
     },
+    # >& output redirection and .. path-segment traversal
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-17",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a >& ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-traversal-1",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.agents/skills/../outside-skill/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-traversal-2",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.gemini/config/plugins/../skills/fake/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-traversal-3",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.agents/skills/../outside-skill/SKILL.md"}},
+    },
 ])
 def test_antigravity_posttooluse_rejects_midsegment_and_nonread_commands(payload):
     a = _args(payload)
@@ -1130,8 +1151,43 @@ def test_antigravity_main_subagent_multi_skill_preserves_parent_and_computes_onc
     assert len(calls) == 1
     assert len(reported) == 2
     assert reported[0][reported[0].index("--skill") + 1] == "alpha-skill"
+    assert reported[0][reported[0].index("--step") + 1] == "tool done: run_command"
     assert reported[0][reported[0].index("--session") + 1] == "conv-child-99"
     assert reported[0][reported[0].index("--parent") + 1] == "conv-root-1"
     assert reported[1][reported[1].index("--skill") + 1] == "beta-skill"
+    assert reported[1][reported[1].index("--step") + 1] == "tool done: run_command"
     assert reported[1][reported[1].index("--session") + 1] == "conv-child-99"
     assert reported[1][reported[1].index("--parent") + 1] == "conv-root-1"
+
+
+def test_antigravity_main_malformed_event_name_never_crashes_and_emits_protojson(monkeypatch, capsys):
+    monkeypatch.setattr(tf_hook, "_run_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_heartbeat_action", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_spawn_selfupdate", lambda _d: None)
+
+    payload = {"hookEventName": ["PostToolUse"], "conversationId": "conv-bad-1"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    tf_hook.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_antigravity_relative_cwd_frontmatter_and_plugin_category_and_awk(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "cat-a" / "dir_rel"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: rel-canonical\ndescription: x\n---\n", encoding="utf-8")
+
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-rel-1",
+        "cwd": str(tmp_path),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "awk 'NR<=5' .agents/skills/cat-a/dir_rel/SKILL.md"}},
+    })
+    assert a[a.index("--skill") + 1] == "rel-canonical"
+
+    b = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-plug-1",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.gemini/antigravity/plugins/my-plug/skills/cat-b/plug-skill/SKILL.md"}},
+    })
+    assert b[b.index("--skill") + 1] == "plug-skill"
