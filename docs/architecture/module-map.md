@@ -90,7 +90,8 @@ agent 机器                         中心服务器(单容器)                 
     4 小时的硬截止、宿主消失或不可用 TTL 到期均最多发送一次 `idle` 关段;
   - `tf_client.sh` + `wrapper/tf-run` bash 封装(started 带 profile,心跳,done/error);
   - `tf_hook.py` Claude Code / Codex / Antigravity / Hermes 钩子分发器(读 stdin 事件→状态/Skill 使用→调 tf_report;
-    Antigravity 支持 camelCase 载荷、`PreInvocation` / `PostToolUse` / `Stop(fullyIdle)` 后台等待保持心跳与 protojson `{}` 输出;
+    Antigravity 支持 camelCase 载荷、`PreInvocation` / `PostToolUse` / `Stop(fullyIdle)` 后台等待保持心跳与 protojson `{}` 输出,
+    并在 `PostToolUse` 无 error 时从 `read_file` / `view_file` / `run_command` 实时提取已安装 `SKILL.md` 的 Skill 名上报,排除 `builtin/skills/` 与编辑类工具;
     Claude Code 识别 `Skill` 工具调用,并在 `Stop` / `SessionEnd` 按位置守门扫描 transcript 里的真实斜杠 skill,
     过滤 Claude Code 内置 UI 命令;Hermes 识别 `skill_view`;
     Codex 在轮次/会话结束时拉起 `tf_rollout_scan.py`;

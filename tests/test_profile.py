@@ -150,3 +150,31 @@ def test_quick_shim_version_returns_none_when_manifest_missing(tmp_path, monkeyp
     tf_profile._QUICK_SHIM_CACHE["loaded"] = False
     tf_profile._QUICK_SHIM_CACHE["version"] = None
     assert tf_profile.quick_shim_version() is None
+
+
+def test_antigravity_skills_includes_plugins_and_workspace_aliases_excludes_builtin(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf_profile, "HOME", tmp_path)
+    _mk_skill(tmp_path / ".gemini" / "config" / "skills" / "pr-gate", "pr-gate")
+    _mk_skill(tmp_path / ".agents" / "skills" / "agent-iter-craft", "agent-iter-craft")
+    _mk_skill(
+        tmp_path / ".gemini" / "config" / "plugins" / "chrome-devtools-plugin" / "skills" / "chrome-devtools",
+        "chrome-devtools",
+    )
+    _mk_skill(
+        tmp_path / ".gemini" / "antigravity" / "plugins" / "extra-plugin" / "skills" / "extra-plugin-skill",
+        "extra-plugin-skill",
+    )
+    _mk_skill(tmp_path / ".gemini" / "antigravity" / "builtin" / "skills" / "conversations", "conversations")
+
+    ws = tmp_path / "workspace"
+    _mk_skill(ws / ".agents" / "skills" / "ws-a", "ws-a")
+    _mk_skill(ws / ".agent" / "skills" / "ws-b", "ws-b")
+    _mk_skill(ws / "_agents" / "skills" / "ws-c", "ws-c")
+    _mk_skill(ws / "_agent" / "skills" / "ws-d", "ws-d")
+
+    names = {s["name"] for s in tf_profile.detect_skills(str(ws), "antigravity")["local"]}
+    assert {
+        "pr-gate", "agent-iter-craft", "chrome-devtools", "extra-plugin-skill",
+        "ws-a", "ws-b", "ws-c", "ws-d",
+    } <= names
+    assert "conversations" not in names

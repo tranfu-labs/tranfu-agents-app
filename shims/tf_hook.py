@@ -24,7 +24,7 @@ the wrapper/hook command loads from the per-runtime tf_env.<runtime>.sh file.
 session_id comes from the hook JSON, so every event in a session shares one
 identity = one card.
 """
-import sys, os, json, re, subprocess, time
+import sys, os, json, re, shlex, subprocess, time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +53,42 @@ POST_TOOL = ("PostToolUse", "post_tool_call")
 TURN_HEARTBEAT_START_EVENTS = ("UserPromptSubmit", "PreToolUse", "PreInvocation", "PostToolUse")
 TURN_HEARTBEAT_STOP_EVENTS = ("Stop", "SessionEnd")
 SKILL_TOOLS = {"skill", "skill_view"}
+_AGY_READ_TOOLS = frozenset({"read_file", "view_file"})
+_AGY_CMD_TOOLS = frozenset({"run_command"})
+_AGY_READ_CMDS = frozenset({"cat", "head", "tail", "less", "more", "bat", "nl", "sed", "awk"})
+_AGY_MAX_SKILL_NAME = 160
+_AGY_SEG = r"[^/\\\"'`\s*?\[\]{}()<>|;&]+"
+_AGY_ROOT_GROUP = (
+    rf"(?:"
+    rf"\.gemini[/\\]config[/\\]skills"
+    rf"|\.gemini[/\\](?:config|antigravity)[/\\]plugins[/\\]{_AGY_SEG}[/\\]skills"
+    rf"|(?:\.agents|\.agent|_agents|_agent)[/\\]skills"
+    rf")"
+)
+# Exact single-path matcher (for read_file/view_file and shlex-split command args):
+# anchored start-to-end so non-path tokens (e.g. `1,10w ~/.agents/...` or `a>~/.agents/...`)
+# never false-match, while allowing spaces in absolute/home/dot-relative parent dirs.
+_AGY_PATH_PREFIX = (
+    r"(?:"
+    r"(?:~|\$\{?HOME\}?|[A-Za-z]:|\.\.?)?[/\\](?:[^<>|;&\"'`\n]*[/\\])?"
+    r"|[^\s<>|;&\"'`\n]+[/\\]"
+    r")?"
+)
+_AGY_EXACT_PATH_RE = re.compile(
+    rf"^{_AGY_PATH_PREFIX}{_AGY_ROOT_GROUP}[/\\](?:{_AGY_SEG}[/\\])?(?P<name>{_AGY_SEG})[/\\]SKILL\.md$"
+)
+# Installed Antigravity skill SKILL.md paths in free text (fallback when shlex fails):
+# left token boundary prevents mid-segment false positives like my_agents/ or foo.agents/.
+_AGY_SKILL_PATH_RE = re.compile(
+    rf"(?<![^\s\"'`<>|;&(=])"
+    rf"(?P<full>"
+    rf"(?:(?:~|\$\{{?HOME\}}?|[^\s\"'`<>|;&]*?)[/\\])?"
+    rf"{_AGY_ROOT_GROUP}"
+    rf"[/\\](?:{_AGY_SEG}[/\\])?(?P<name>{_AGY_SEG})[/\\]SKILL\.md"
+    rf")(?=$|[\s\"'`<>|;&),:])"
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_REDIR_OP_RE = re.compile(r"^(?:\d+)?(?:>>?\|?|>&)$|^&>>?\|?$")
 # Self-update checks piggy-back on these hook events. SessionStart is the
 # canonical trigger; UserPromptSubmit / Stop / SessionEnd are added so that
 # *long* sessions (which never see a fresh SessionStart) still get a chance
@@ -96,11 +132,283 @@ def _skill_from_tool_input(d):
     return ""
 
 
-def _skill_name(d, ev, tool):
+def _antigravity_tool_args(d):
+    tc = d.get("toolCall")
+    args = tc.get("args") if isinstance(tc, dict) else None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = None
+    if isinstance(args, dict):
+        return args
+    for key in ("tool_input", "toolInput", "input", "arguments"):
+        payload = d.get(key)
+        if isinstance(payload, dict):
+            return payload
+    return {}
+
+
+def _frontmatter_skill_name(path, cwd=""):
+    """Best-effort read of SKILL.md frontmatter `name:` to match tf_profile.py."""
+    if not path:
+        return ""
+    try:
+        expanded = os.path.expandvars(os.path.expanduser(path))
+        if not os.path.isabs(expanded) and cwd:
+            expanded = os.path.join(cwd, expanded)
+        if not os.path.isfile(expanded):
+            return ""
+        with open(expanded, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(2048)
+        m = re.search(r"^---\s*(.*?)\s*---", head, re.S | re.M)
+        front = m.group(1) if m else head[:500]
+        nm = re.search(r"^name:\s*(.+)$", front, re.M)
+        if nm:
+            val = nm.group(1).strip().strip("\"' ")
+            if val:
+                return val[:_AGY_MAX_SKILL_NAME]
+    except Exception:
+        pass
+    return ""
+
+
+def _antigravity_skill_from_exact_path(path, cwd=""):
+    if not isinstance(path, str) or "SKILL.md" not in path:
+        return ""
+    p = path.strip()
+    if not p:
+        return ""
+    m = _AGY_EXACT_PATH_RE.fullmatch(p)
+    if not m:
+        return ""
+    dir_name = (m.group("name") or "").strip()
+    if not dir_name or dir_name in (".", "..", ".archive"):
+        return ""
+    norm_check = p.replace("\\", "/")
+    if (".." in norm_check.split("/")
+            or "/.archive/" in norm_check
+            or norm_check.startswith(".archive/")
+            or "/builtin/skills/" in norm_check):
+        return ""
+    return _frontmatter_skill_name(p, cwd=cwd) or dir_name[:_AGY_MAX_SKILL_NAME]
+
+
+def _antigravity_skills_from_text(text, *, exact_path=None, cwd="", reject_after_redir=False):
+    if not isinstance(text, str) or "SKILL.md" not in text:
+        return []
+    if exact_path is not None:
+        slug = _antigravity_skill_from_exact_path(exact_path, cwd=cwd)
+        return [slug] if slug else []
+    found = []
+    seen = set()
+    for m in _AGY_SKILL_PATH_RE.finditer(text):
+        if reject_after_redir and ">" in text[:m.start()]:
+            continue
+        full = m.group("full")
+        dir_name = (m.group("name") or "").strip()
+        if not dir_name or dir_name in (".", "..", ".archive"):
+            continue
+        norm_check = full.replace("\\", "/")
+        if (".." in norm_check.split("/")
+                or "/.archive/" in norm_check
+                or norm_check.startswith(".archive/")
+                or "/builtin/skills/" in norm_check):
+            continue
+        slug = _frontmatter_skill_name(full, cwd=cwd) or dir_name[:_AGY_MAX_SKILL_NAME]
+        if slug and slug not in seen:
+            seen.add(slug)
+            found.append(slug)
+    return found
+
+
+def _split_shell_subcommands(cmd):
+    """Split a shell command line into sub-commands on unquoted &&, ||, ;, |, &, \\n
+    (preserving fd redirections >&, &>, <&)."""
+    parts = []
+    buf = []
+    quote = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 1
+                buf.append(cmd[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        is_amp_split = (
+            ch == "&"
+            and (
+                (i + 1 < n and cmd[i + 1] == "&")
+                or (
+                    not (i > 0 and cmd[i - 1] in (">", "<"))
+                    and not (i + 1 < n and cmd[i + 1] == ">")
+                )
+            )
+        )
+        if ch in (";", "|", "\n") or is_amp_split:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+            if ch in ("|", "&") and i + 1 < n and cmd[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
+def _parse_leading_read_cmd(tokens):
+    """Strip leading VAR=... and `env` wrappers; return (exe, arg_tokens) if exe
+    is in _AGY_READ_CMDS (and not `sed -i`/`--in-place`), else (None, [])."""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < n:
+                et = tokens[i]
+                if et == "--":
+                    i += 1
+                    break
+                if et in ("-u", "-C", "-S"):
+                    i += 2
+                    continue
+                if et.startswith("-") or _ENV_ASSIGN_RE.match(et):
+                    i += 1
+                    continue
+                break
+            continue
+        break
+    if i >= n:
+        return None, []
+    exe = os.path.basename(tokens[i])
+    if exe not in _AGY_READ_CMDS:
+        return None, []
+    rest = tokens[i + 1:]
+    if exe == "sed":
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok == "--":
+                break
+            if tok in ("-e", "-f"):
+                j += 2
+                continue
+            if tok == "--in-place" or tok.startswith("--in-place="):
+                return None, []
+            if tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
+                return None, []
+            j += 1
+    return exe, rest
+
+
+def _antigravity_skills_from_command(cmd, cwd=""):
+    if not isinstance(cmd, str) or "SKILL.md" not in cmd:
+        return []
+    found = []
+    seen = set()
+    for seg in _split_shell_subcommands(cmd):
+        if "SKILL.md" not in seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            raw_tokens = seg.split()
+            exe, _ = _parse_leading_read_cmd(raw_tokens)
+            if not exe:
+                continue
+            for slug in _antigravity_skills_from_text(seg, cwd=cwd, reject_after_redir=True):
+                if slug not in seen:
+                    seen.add(slug)
+                    found.append(slug)
+            continue
+        exe, rest = _parse_leading_read_cmd(tokens)
+        if not exe:
+            continue
+        skip_next = False
+        for tok in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if _REDIR_OP_RE.match(tok):
+                skip_next = True
+                continue
+            if ">" in tok:
+                continue
+            if tok.startswith("<") and not tok.startswith("<<"):
+                tok = tok[1:]
+            if "SKILL.md" not in tok:
+                continue
+            slug = _antigravity_skill_from_exact_path(tok, cwd=cwd)
+            if slug and slug not in seen:
+                seen.add(slug)
+                found.append(slug)
+    return found
+
+
+def _antigravity_skills(d, ev, tool):
+    """Extract installed skill slug(s) read via Antigravity PostToolUse
+    (read_file / view_file / run_command). Built-in skills are excluded."""
+    if os.environ.get("TF_REPORT_SKILLS") == "0":
+        return []
+    if not _is_antigravity_payload(d) or ev != "PostToolUse":
+        return []
+    if d.get("error"):
+        return []
+    tool_low = str(tool or "").casefold()
+    args = _antigravity_tool_args(d)
+    cwd = d.get("cwd") if isinstance(d.get("cwd"), str) else ""
+    if tool_low in _AGY_READ_TOOLS:
+        for key in ("Path", "AbsolutePath", "path", "file_path", "target_file"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return _antigravity_skills_from_text(val, exact_path=val.strip(), cwd=cwd)
+        return []
+    if tool_low in _AGY_CMD_TOOLS:
+        for key in ("CommandLine", "command", "cmd"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return _antigravity_skills_from_command(val, cwd=cwd)
+        return []
+    return []
+
+
+def _skill_name(d, ev, tool, *, agy_skills=None):
     if os.environ.get("TF_REPORT_SKILLS") == "0":
         return ""
     if ev in PRE_TOOL and str(tool).casefold() in SKILL_TOOLS:
         return _skill_from_tool_input(d)
+    if agy_skills is None:
+        agy_skills = _antigravity_skills(d, ev, tool)
+    if agy_skills:
+        return agy_skills[0]
     return ""
 
 
@@ -109,8 +417,13 @@ def _is_antigravity_payload(d):
 
 
 def _event_name(d):
-    return (d.get("hook_event_name") or d.get("hookEventName")
-            or d.get("event") or d.get("type") or "")
+    if not isinstance(d, dict):
+        return ""
+    for key in ("hook_event_name", "hookEventName", "event", "type"):
+        val = d.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
 
 
 def _session_id(d):
@@ -150,7 +463,25 @@ def _heartbeat_mode(d):
     return None
 
 
-def resolve(d):
+def _parent_session_id(d, sid=None):
+    if not isinstance(d, dict):
+        return ""
+    if sid is None:
+        sid = _session_id(d)
+    session_obj = d.get("session") if isinstance(d.get("session"), dict) else {}
+    extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+    root_cid = d.get("rootConversationId") or ""
+    if root_cid and str(root_cid) == str(sid):
+        root_cid = ""
+    # subagent -> parent run, so the agent tree can be reconstructed (TATP §1)
+    return str(
+        d.get("parent_session_id") or d.get("parent_id")
+        or d.get("parentConversationId") or root_cid
+        or extra.get("parent_session_id") or session_obj.get("parent_id") or ""
+    )
+
+
+def resolve(d, *, _agy_skills=None):
     """Map a hook payload dict -> tf_report.py argv (sans the python3/script
     prefix), or None if the event isn't one we report. Pure & testable."""
     if not isinstance(d, dict):
@@ -169,16 +500,8 @@ def resolve(d):
         step = f"tool: {tool}"
     elif ev in POST_TOOL and tool:
         step = f"tool done: {tool}"
-    session_obj = d.get("session") if isinstance(d.get("session"), dict) else {}
-    extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
     sid = _session_id(d)
-    root_cid = d.get("rootConversationId") or ""
-    if root_cid and str(root_cid) == str(sid):
-        root_cid = ""
-    # subagent -> parent run, so the agent tree can be reconstructed (TATP §1)
-    parent = (d.get("parent_session_id") or d.get("parent_id")
-              or d.get("parentConversationId") or root_cid
-              or extra.get("parent_session_id") or session_obj.get("parent_id") or "")
+    parent = _parent_session_id(d, sid)
     args = ["--status", status, "--step", step]
     if sid:
         args += ["--session", str(sid)]
@@ -186,7 +509,7 @@ def resolve(d):
         args += ["--parent", str(parent)]
     if prof:
         args += ["--profile"]
-    skill = _skill_name(d, ev, tool)
+    skill = _skill_name(d, ev, tool, agy_skills=_agy_skills)
     if skill:
         args += ["--skill", skill]
     return args
@@ -518,20 +841,43 @@ def main():
         _spawn_selfupdate(d)
     except Exception:
         pass  # self-update must never break the session
-    rargs = resolve(d)
-    if rargs is not None:
-        ev = _event_name(d)
-        tool = _tool_name(d)
-        hb_mode = _heartbeat_mode(d)
-        if hb_mode == "stop":
-            _heartbeat_action("stop", d)
-        _run_report(rargs,
-                    ev=ev,
-                    tool=tool,
-                    sid=_session_id(d),
-                    skill=_skill_name(d, ev, tool))
-        if hb_mode == "start":
-            _heartbeat_action("start", d)
+    try:
+        ev = _event_name(d) if isinstance(d, dict) else ""
+        tool = _tool_name(d) if isinstance(d, dict) else ""
+        agy_skills = _antigravity_skills(d, ev, tool) if ev in MAP else []
+        rargs = resolve(d, _agy_skills=agy_skills)
+        if rargs is not None:
+            sid = _session_id(d)
+            hb_mode = _heartbeat_mode(d)
+            if hb_mode == "stop":
+                _heartbeat_action("stop", d)
+            _run_report(rargs,
+                        ev=ev,
+                        tool=tool,
+                        sid=sid,
+                        skill=_skill_name(d, ev, tool, agy_skills=agy_skills))
+            if hb_mode == "start":
+                _heartbeat_action("start", d)
+            extra_agy_skills = agy_skills[1:]
+            if extra_agy_skills:
+                # Reuse the main event's --status/--step so server ingest records
+                # skill_uses idempotently while hitting same_state dedup (no extra
+                # events row or pod_step overwrite).
+                base_args = []
+                i = 0
+                while i < len(rargs):
+                    if rargs[i] == "--profile":
+                        i += 1
+                    elif rargs[i] == "--skill":
+                        i += 2
+                    else:
+                        base_args.append(rargs[i])
+                        i += 1
+                for nm in extra_agy_skills:
+                    _run_report(base_args + ["--skill", nm],
+                                ev=ev, tool=tool, sid=sid, skill=nm)
+    except Exception:
+        pass  # telemetry must never crash or block the host agent
     try:
         scan_codex_skills(d)
     except Exception:
