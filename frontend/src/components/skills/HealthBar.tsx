@@ -1,9 +1,9 @@
 import { Link, useLocation } from 'react-router-dom'
 import type { SkillsEvidenceKind, SkillsOverview } from '../../lib/types'
-import { evidencePath, publishedSkillsPath } from '../../lib/skillsEvidence'
+import { evidencePath, publishedSkillsPath } from '../../lib/skillsEvidence.ts'
 
 function pct(value?: number) {
-  return `${Math.round(Number(value || 0) * 100)}%`
+  return `${(Number(value || 0) * 100).toFixed(1)}%`
 }
 
 function OperatorHealth({ data, t }: { data: SkillsOverview | null; t: (key: string) => string }) {
@@ -45,7 +45,7 @@ export function HealthBar({ data, view = 'skill', t }: { data: SkillsOverview | 
   const installed = data?.funnel?.installed?.length || 0
   const idle = data?.governance?.idle_installed?.count ?? data?.funnel?.idle?.length ?? 0
   const catalogCount = data?.funnel?.catalog?.length || 0
-  const usedCompany = data?.funnel?.used_30d?.length || 0
+  const usedCompany = data?.period_comparison?.current_company_skill_count ?? data?.funnel?.used_30d?.length ?? 0
   const values: Array<{ title: string; value: string; kind: SkillsEvidenceKind; to?: string }> = [
     { title: t('kpiUntrackedShare'), value: pct(data?.period_comparison?.current_untracked_share ?? data?.governance?.untracked_usage?.ratio), kind: 'untracked' },
     { title: t('kpiUnusedRatio'), value: pct(installed ? idle / installed : 0), kind: 'unused_ratio' },

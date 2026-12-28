@@ -150,6 +150,14 @@ test('agent windows use the service day and compare adjacent equal ranges', () =
   assert.equal(formatAgentDelta(0, 0), '—')
   assert.equal(formatAgentDelta(3, 0), '+∞%')
   assert.equal(formatAgentDelta(3, 0, false), '—')
+  assert.equal(formatAgentDelta(10, 10), '0%')
+  assert.equal(formatAgentDelta(999, 1000), '0%')
+  assert.equal(formatAgentDelta(0.5, 0.25), '+100%')
+  assert.equal(formatAgentDelta(0.75, 0.5), '+50%')
+  assert.equal(formatAgentDelta(Number.NaN, 5), '—')
+  assert.equal(formatAgentDelta(5, Number.NaN), '—')
+  assert.equal(formatAgentDelta(Number.POSITIVE_INFINITY, 5), '—')
+  assert.equal(formatAgentDelta(5, Number.NEGATIVE_INFINITY), '—')
 })
 
 test('agent custom windows keep service-day boundaries and window aggregation', () => {
@@ -194,7 +202,7 @@ test('agent KPI model preserves eight facts and maps actions without erasing unr
   assert.equal(cards[0].value, '9m')
   assert.equal(cards[0].delta, '+50%')
   assert.equal(cards[1].value, '3m')
-  assert.equal(cards[1].delta, '+0%')
+  assert.equal(cards[1].delta, '0%')
   assert.equal(cards[2].value, '3')
   assert.equal(cards[3].detail, '1/5 agentVisibleTotal')
   assert.equal(cards[4].value, '1')

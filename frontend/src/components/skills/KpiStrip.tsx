@@ -1,8 +1,8 @@
 import { Link, useLocation } from 'react-router-dom'
 import type { SkillsEvidenceKind, SkillsOverview } from '../../lib/types'
-import { deltaRatio, formatDelta } from '../../lib/skillsDashboard'
-import { evidencePath, publishedSkillsPath } from '../../lib/skillsEvidence'
-import { compactNameList, kpiShortConclusion, windowChangeLabel, windowPeriodLabel } from '../../lib/skillsPresentation'
+import { deltaPoints, deltaRatio, formatDelta, formatDeltaPoints } from '../../lib/skillsDashboard.ts'
+import { evidencePath, publishedSkillsPath } from '../../lib/skillsEvidence.ts'
+import { compactNameList, kpiShortConclusion, windowChangeLabel, windowPeriodLabel } from '../../lib/skillsPresentation.ts'
 
 type EvidenceCard = {
   label: string
@@ -26,9 +26,12 @@ function pct(value?: number) {
   return `${((Number(value || 0)) * 100).toFixed(1)}%`
 }
 
-function Delta({ current, previous, snapshot, t }: { current?: number; previous?: number; snapshot?: boolean; t: (key: string) => string }) {
+function Delta({ current, previous, pct, snapshot, t }: { current?: number; previous?: number; pct?: boolean; snapshot?: boolean; t: (key: string) => string }) {
   if (snapshot) return <span className="delta snapshot">{t('snapshot')}</span>
-  const ratio = deltaRatio(Number(current || 0), Number(previous || 0))
+  const safeCurrent = current !== undefined && current !== null && Number.isFinite(Number(current)) ? Number(current) : 0
+  const safePrevious = previous !== undefined && previous !== null && Number.isFinite(Number(previous)) ? Number(previous) : 0
+  if (pct) return <span className="delta">{formatDeltaPoints(deltaPoints(safeCurrent, safePrevious))}</span>
+  const ratio = deltaRatio(safeCurrent, safePrevious)
   return <span className="delta">{formatDelta(ratio)}</span>
 }
 
@@ -85,7 +88,9 @@ export function KpiStrip({ data, view = 'skill', t }: { data: SkillsOverview | n
   }
   const period = data?.period_comparison
   const catalogCount = data?.funnel?.catalog?.length || 0
-  const usedCompany = data?.funnel?.used_30d?.length || period?.current_company_skill_count || 0
+  const usedCompany = period?.current_company_skill_count !== undefined
+    ? period.current_company_skill_count
+    : (data?.funnel?.used_30d?.length || 0)
   const previousCompany = period?.previous_company_skill_count || 0
   const installed = data?.funnel?.installed?.length || 0
   const idle = data?.governance?.idle_installed?.count ?? data?.funnel?.idle?.length ?? 0
@@ -127,7 +132,7 @@ export function KpiStrip({ data, view = 'skill', t }: { data: SkillsOverview | n
               </div>
               <div className="l">{card.label}</div>
               <span className="evidence-names">{card.detail || compactNameList(card.names, 1)}</span>
-              <Delta current={card.pct ? Number(card.current) : Number(card.current || 0)} previous={card.pct ? Number(card.previous) : Number(card.previous || 0)} snapshot={card.snapshot} t={t} />
+              <Delta current={card.current} previous={card.previous} pct={card.pct} snapshot={card.snapshot} t={t} />
             </div>
         ))}
       </div>

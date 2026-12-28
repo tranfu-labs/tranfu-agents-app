@@ -3,16 +3,34 @@ import type { SkillTableRow } from './types'
 export type RankItem = SkillTableRow & { isOther?: boolean; names?: string[]; value: number }
 
 export function deltaRatio(current: number, previous: number): number | null {
+  if (!Number.isFinite(current) || !Number.isFinite(previous)) return null
   if (!previous && !current) return null
-  if (!previous && current > 0) return Number.POSITIVE_INFINITY
-  return (current - previous) / Math.max(1, previous)
+  if (!previous) return current > 0 ? Number.POSITIVE_INFINITY : null
+  return (current - previous) / previous
 }
 
 export function formatDelta(value: number | null | undefined) {
-  if (value === null || value === undefined || Number.isNaN(value)) return '—'
-  if (!Number.isFinite(value)) return '+∞%'
-  const sign = value > 0 ? '+' : ''
-  return `${sign}${(value * 100).toFixed(1)}%`
+  if (value === null || value === undefined) return '—'
+  if (value === Number.POSITIVE_INFINITY) return '+∞%'
+  if (!Number.isFinite(value)) return '—'
+  const pct = value * 100
+  const rounded = Number(pct.toFixed(1))
+  if (rounded === 0) return '0.0%'
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}%`
+}
+
+export function deltaPoints(current: number, previous: number): number | null {
+  if (!Number.isFinite(current) || !Number.isFinite(previous)) return null
+  if (!previous && !current) return null
+  return current - previous
+}
+
+export function formatDeltaPoints(value: number | null | undefined) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—'
+  const points = value * 100
+  const rounded = Number(points.toFixed(1))
+  if (rounded === 0) return '0.0pp'
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}pp`
 }
 
 export function buildRankItems(rows: SkillTableRow[], topN: number): RankItem[] {

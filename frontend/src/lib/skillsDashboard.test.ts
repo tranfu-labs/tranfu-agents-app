@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { angleSpan, buildDonutSegments, buildSourceDonutSegments, donutArcPath } from './skillsAttribution.ts'
-import { buildRankItems, deltaRatio, formatDelta } from './skillsDashboard.ts'
+import { buildRankItems, deltaPoints, deltaRatio, formatDelta, formatDeltaPoints } from './skillsDashboard.ts'
 import { SKILLS_CHART_MAX_BAR_WIDTH, resolveSkillsChartLayout } from './skillsChartLayout.ts'
 import { classifySkillHealth } from './skillsThresholds.ts'
 import { resolveSkillsWindow } from './skillsWindow.ts'
@@ -104,11 +104,41 @@ test('rank bars aggregate long tail after top N', () => {
   assert.equal(buildRankItems(rows.slice(0, 8), 8).some((item) => item.isOther), false)
 })
 
-test('delta formatting handles zero previous values', () => {
+test('delta formatting handles zero previous values and fractional ratios', () => {
   assert.equal(formatDelta(deltaRatio(1, 0)), '+∞%')
   assert.equal(formatDelta(deltaRatio(0, 0)), '—')
   assert.equal(formatDelta(deltaRatio(15, 10)), '+50.0%')
   assert.equal(formatDelta(deltaRatio(5, 10)), '-50.0%')
+  assert.equal(formatDelta(deltaRatio(10, 10)), '0.0%')
+  assert.equal(formatDelta(deltaRatio(0.5, 0.25)), '+100.0%')
+  assert.equal(formatDelta(deltaRatio(0.25, 0.5)), '-50.0%')
+  assert.equal(formatDelta(-0.0001), '0.0%')
+  assert.equal(deltaRatio(5, Number.NaN), null)
+  assert.equal(deltaRatio(Number.NaN, 5), null)
+  assert.equal(deltaRatio(Number.POSITIVE_INFINITY, 5), null)
+  assert.equal(deltaRatio(5, Number.NEGATIVE_INFINITY), null)
+  assert.equal(formatDelta(Number.POSITIVE_INFINITY), '+∞%')
+  assert.equal(formatDelta(Number.NEGATIVE_INFINITY), '—')
+  assert.equal(formatDelta(Number.NaN), '—')
+})
+
+test('delta points format percentage-point changes without infinity on zero baseline', () => {
+  assert.equal(deltaPoints(0, 0), null)
+  assert.equal(deltaPoints(Number.NaN, 0.5), null)
+  assert.equal(deltaPoints(0.5, Number.NaN), null)
+  assert.equal(deltaPoints(Number.POSITIVE_INFINITY, 0.5), null)
+  assert.equal(deltaPoints(0.5, Number.NEGATIVE_INFINITY), null)
+  assert.equal(formatDeltaPoints(deltaPoints(0, 0)), '—')
+  assert.equal(formatDeltaPoints(deltaPoints(0.818, 0)), '+81.8pp')
+  assert.equal(formatDeltaPoints(deltaPoints(0, 0.545)), '-54.5pp')
+  assert.equal(formatDeltaPoints(deltaPoints(0.523, 0.5)), '+2.3pp')
+  assert.equal(formatDeltaPoints(deltaPoints(0.5, 0.5)), '0.0pp')
+  assert.equal(formatDeltaPoints(-0.0001), '0.0pp')
+  assert.equal(formatDeltaPoints(null), '—')
+  assert.equal(formatDeltaPoints(undefined), '—')
+  assert.equal(formatDeltaPoints(Number.NaN), '—')
+  assert.equal(formatDeltaPoints(Number.POSITIVE_INFINITY), '—')
+  assert.equal(formatDeltaPoints(Number.NEGATIVE_INFINITY), '—')
 })
 
 test('source donut parent and child angles remain consistent and omit zero sectors', () => {

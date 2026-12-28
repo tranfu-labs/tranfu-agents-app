@@ -9,9 +9,11 @@ import './skillsCopy.test.ts'
 import './agentsDashboard.test.ts'
 import './tokenUsageQuery.test.ts'
 import './tokenUsagePayload.test.ts'
+import './tokenUsageMetrics.test.ts'
 import './operatorDetailQuery.test.ts'
 import './operatorDetailAnalysis.test.ts'
 import '../components/skills/OperatorSkillAnalysis.test.tsx'
+import '../components/skills/KpiStrip.test.tsx'
 import { runApiCacheTests } from './apiCache.test.ts'
 
 await runApiCacheTests()

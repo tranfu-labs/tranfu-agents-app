@@ -242,10 +242,13 @@ export function hasCompleteAgentWindow(overviewDays: string[], selectedDays: str
 
 export function formatAgentDelta(current: number, previous: number, previousAvailable = true) {
   if (!previousAvailable) return '—'
+  if (!Number.isFinite(current) || !Number.isFinite(previous)) return '—'
   if (!current && !previous) return '—'
   if (!previous) return current > 0 ? '+∞%' : '—'
-  const delta = ((current - previous) / Math.max(1, previous)) * 100
-  return `${delta >= 0 ? '+' : ''}${Math.round(delta)}%`
+  const delta = ((current - previous) / previous) * 100
+  const rounded = Math.round(delta)
+  if (Object.is(rounded, -0) || rounded === 0) return '0%'
+  return `${rounded > 0 ? '+' : ''}${rounded}%`
 }
 
 function percent(value: number | null | undefined) {

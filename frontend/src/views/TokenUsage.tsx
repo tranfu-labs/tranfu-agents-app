@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import { Empty, SectionTitle } from '../components/Common'
 import { MiniTrend } from '../components/Charts'
 import { fetchTokenUsageErrors } from '../lib/api'
+import { changeRate, computeHealthMetrics, computeTokenMetrics, errorRateFromCounts, errorRateOf, pct, shareRatio, signedPct } from '../lib/tokenUsageMetrics'
 import { resolveTokenUsageDisplayState } from '../lib/tokenUsagePayload'
 import { unix } from '../lib/tokenUsageRange'
 import { normalizeTokenUsageFilters, resolveTokenUsageModel, tokenUsageCustomRangeIssue, tokenUsagePayloadMatchesQuery, tokenUsagePresetPatch } from '../lib/tokenUsageQuery'
@@ -69,17 +70,6 @@ function shortMoneyFromUsd(value?: number | null) {
     return `$${new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(usd)}`
   }
   return moneyUsd(usd)
-}
-
-function pct(value: number) {
-  if (!Number.isFinite(value)) return '—'
-  return `${Math.round(value * 1000) / 10}%`
-}
-
-function signedPct(value: number) {
-  if (!Number.isFinite(value)) return '—'
-  const sign = value > 0 ? '+' : ''
-  return `${sign}${pct(value)}`
 }
 
 function ts(value?: number) {
@@ -197,13 +187,6 @@ function ChartHeading({ icon, title, total, actions }: { icon: IconName; title: 
   )
 }
 
-function errorRateOf(row: TokenUsageSummary) {
-  if (row.request_count == null || row.error_count == null) return Number.NaN
-  const requests = Number(row.request_count || 0)
-  const errors = Number(row.error_count || 0)
-  return errors / Math.max(1, requests + errors)
-}
-
 function buildRiskAlerts(row: EnrichedTokenRow, trendValues: number[], modelRows: TokenModelUsage[]): RiskAlert[] {
   const alerts: RiskAlert[] = []
   const quota = Number(row.quota || 0)
@@ -265,25 +248,6 @@ function enrichRows(rows: TokenUsageSummary[], trends: TokenUsageTrend[], models
   })
 }
 
-function computeTokenMetrics(rows: EnrichedTokenRow[]) {
-  const sumKnown = (field: 'quota' | 'token_used' | 'request_count' | 'error_count') =>
-    rows.every((row) => row[field] != null) ? rows.reduce((sum, row) => sum + Number(row[field]), 0) : undefined
-  const quota = sumKnown('quota')
-  const tokenUsed = sumKnown('token_used')
-  const requests = sumKnown('request_count')
-  const errors = sumKnown('error_count')
-  const riskCount = rows.filter((row) => row.riskReasons.length).length
-  return {
-    quota,
-    tokenUsed,
-    requests,
-    errors,
-    active: requests == null ? undefined : rows.filter((row) => Number(row.request_count || 0) > 0).length,
-    errorRate: requests == null || errors == null ? Number.NaN : errors / Math.max(1, requests + errors),
-    riskCount,
-  }
-}
-
 function buildGroupBreakdown(rows: EnrichedTokenRow[], modelRows: TokenModelUsage[]): GroupBreakdownItem[] {
   const map = new Map<string, Omit<GroupBreakdownItem, 'color'>>()
   const groupByTokenId = new Map<number, string>()
@@ -315,12 +279,6 @@ function projectMonthlyQuota(quota: number | undefined, startTimestamp: number, 
   const daysInMonth = new Date(end.getFullYear(), end.getMonth() + 1, 0).getDate()
   const elapsedDays = Math.max(1 / 24, (endTimestamp - startTimestamp) / 86400)
   return (quota / elapsedDays) * daysInMonth
-}
-
-function changeRate(current: number | undefined, previous: number | undefined) {
-  if (current == null || previous == null) return Number.NaN
-  if (!previous) return current ? 1 : 0
-  return (current - previous) / previous
 }
 
 function ChartTip({ tip }: { tip: Tooltip | null }) {
@@ -676,7 +634,7 @@ function TokenGroupDrawer({ item, total, onClose }: { item: GroupBreakdownItem |
     modelMap.set(modelName, model)
   })
   const topModels = [...modelMap.values()].sort((a, b) => b.quota - a.quota).slice(0, 4)
-  const errorRate = Number(item.errors || 0) / Math.max(1, Number(item.requests || 0) + Number(item.errors || 0))
+  const errorRate = errorRateFromCounts(item.requests, item.errors)
   return (
     <div className="token-drawer-backdrop" onMouseDown={onClose}>
       <aside className="token-drawer" onMouseDown={(event) => event.stopPropagation()}>
@@ -690,7 +648,7 @@ function TokenGroupDrawer({ item, total, onClose }: { item: GroupBreakdownItem |
         </div>
         <div className="token-detail-grid">
           <div><span>消耗金额</span><b>{moneyFromUsd(item.value)}</b></div>
-          <div><span>占总消耗</span><b>{total == null ? '—' : pct(item.value / Math.max(1, total))}</b></div>
+          <div><span>占总消耗</span><b>{total == null || total <= 0 ? '—' : pct(shareRatio(item.value, total))}</b></div>
           <div><span>KEY 数</span><b>{n(item.count)}</b></div>
           <div><span>请求数</span><b>{n(item.requests)}</b></div>
           <div><span>失败率</span><b>{pct(errorRate)}</b></div>
@@ -702,7 +660,7 @@ function TokenGroupDrawer({ item, total, onClose }: { item: GroupBreakdownItem |
             <div className="token-group-row" key={row.token_id}>
               <span><i style={{ background: item.color }} />{row.token_name || `#${row.token_id}`}</span>
               <b>{moneyFromUsd(row.quota)}</b>
-              <em>{pct(Number(row.quota || 0) / Math.max(1, item.value))}</em>
+              <em>{item.value <= 0 ? '—' : pct(shareRatio(Number(row.quota || 0), item.value))}</em>
             </div>
           )) : <p>暂无 KEY 数据</p>}
         </div>
@@ -731,26 +689,8 @@ function TokenGroupDrawer({ item, total, onClose }: { item: GroupBreakdownItem |
   )
 }
 
-function weightedPercentile(values: Array<{ value: number; weight: number }>, percentile: number) {
-  const sorted = values.filter((item) => item.value > 0 && item.weight > 0).sort((a, b) => a.value - b.value)
-  const total = sorted.reduce((sum, item) => sum + item.weight, 0)
-  let seen = 0
-  for (const item of sorted) {
-    seen += item.weight
-    if (seen / Math.max(1, total) >= percentile) return item.value
-  }
-  return sorted.at(-1)?.value || 0
-}
-
 function HealthPanel({ rows, metrics, onSelectToken }: { rows: EnrichedTokenRow[]; metrics: { requests?: number; errors?: number; tokenUsed?: number }; onSelectToken: (tokenId: number) => void }) {
-  const healthKnown = metrics.requests != null && metrics.errors != null
-  const latencyKnown = healthKnown && rows.every((row) => !row.request_count || row.avg_use_time != null)
-  const total = healthKnown ? metrics.requests! + metrics.errors! : 0
-  const successRate = healthKnown ? metrics.requests! / Math.max(1, total) : Number.NaN
-  const latencyWeight = rows.reduce((sum, row) => sum + Number(row.avg_use_time || 0) * Number(row.request_count || 0), 0)
-  const avgLatency = latencyKnown ? latencyWeight / Math.max(1, metrics.requests!) : Number.NaN
-  const p95Latency = latencyKnown ? weightedPercentile(rows.map((row) => ({ value: Number(row.avg_use_time || 0), weight: Number(row.request_count || 0) })), 0.95) : Number.NaN
-  const throughput = latencyKnown && metrics.tokenUsed != null ? metrics.tokenUsed / Math.max(1, latencyWeight) : Number.NaN
+  const { successRate, avgLatency, p95Latency, throughput } = computeHealthMetrics(rows, metrics)
   const modelHealth = [...rows.reduce((map, row) => {
     const name = row.top_model && row.top_model !== 'unknown' ? row.top_model : '缺少模型名'
     const item = map.get(name) || { name, requests: 0, errors: 0 }
@@ -771,15 +711,15 @@ function HealthPanel({ rows, metrics, onSelectToken }: { rows: EnrichedTokenRow[
     <section className="frame token-health">
       <div className="token-health-core">
         <b><Icon name="health" />性能健康</b>
-        <span>成功率 <strong className={successRate < 0.9 ? 'bad' : 'good'}>{pct(successRate)}</strong></span>
+        <span>成功率 <strong className={!Number.isFinite(successRate) ? '' : successRate < 0.9 ? 'bad' : 'good'}>{pct(successRate)}</strong></span>
         <span>平均延迟 <strong>{Number.isFinite(avgLatency) ? `${avgLatency.toFixed(2)}s` : '—'}</strong></span>
         <span>P95 <strong>{Number.isFinite(p95Latency) ? `${p95Latency.toFixed(2)}s` : '—'}</strong></span>
         <span>吞吐量 <strong>{Number.isFinite(throughput) ? `${shortN(throughput)} t/s` : '—'}</strong></span>
       </div>
       <div className="token-model-health">
         {modelHealth.map((item) => {
-          const rate = item.requests / Math.max(1, item.requests + item.errors)
-          return <span key={item.name}>{item.name} <i className={rate < 0.9 ? 'bad' : 'good'} /> <b>{pct(rate)}</b></span>
+          const rate = item.requests + item.errors > 0 ? item.requests / (item.requests + item.errors) : Number.NaN
+          return <span key={item.name}>{item.name} <i className={!Number.isFinite(rate) ? '' : rate < 0.9 ? 'bad' : 'good'} /> <b>{pct(rate)}</b></span>
         })}
         {keyErrors.map((item) => <button key={item.name} type="button" className="warn" onClick={() => onSelectToken(item.tokenId)}>KEY失败 {item.name} <i className="bad" /> <b>{pct(item.rate)}</b></button>)}
       </div>
@@ -1152,7 +1092,7 @@ export function TokenUsageView({
   }, [errorLogsReload, query.endTimestamp, query.startTimestamp, selectedRow?.error_count, selectedRow?.group, selectedRow?.token_id, selectedRow?.token_name])
   const metrics = useMemo(() => computeTokenMetrics(filteredBaseRows), [filteredBaseRows])
   const comparisonMetrics = useMemo(() => computeTokenMetrics(filteredComparisonRows), [filteredComparisonRows])
-  const growthRate = changeRate(metrics.quota, comparisonMetrics.quota)
+  const growthRate = changeRate(metrics.quota, comparisonPayload ? comparisonMetrics.quota : undefined)
   const monthlyProjection = projectMonthlyQuota(metrics.quota, query.startTimestamp, query.endTimestamp)
   const allRiskAlerts = useMemo(
     () => filteredBaseRows.flatMap((row) => row.riskReasons).sort((a, b) => ({ bad: 0, warn: 1, info: 2 }[a.severity] - { bad: 0, warn: 1, info: 2 }[b.severity] || b.quota - a.quota)),
