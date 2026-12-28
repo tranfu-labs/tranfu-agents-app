@@ -198,9 +198,21 @@ def _skill_sources(runtime, cwd):
     if rt == "codex":
         return [flat(HOME / ".codex" / "skills"), flat(Path(cwd) / ".codex" / "skills")]
     if rt in ("antigravity", "agy"):
-        return [nested(HOME / ".gemini" / "config" / "skills", skip_symlinks=False),
-                nested(HOME / ".agents" / "skills", skip_symlinks=False),
-                nested(Path(cwd) / ".agents" / "skills", skip_symlinks=False)]
+        sources = [
+            nested(HOME / ".gemini" / "config" / "skills", skip_symlinks=False),
+            nested(HOME / ".agents" / "skills", skip_symlinks=False),
+        ]
+        for plugins_root in (
+            HOME / ".gemini" / "config" / "plugins",
+            HOME / ".gemini" / "antigravity" / "plugins",
+        ):
+            if plugins_root.is_dir():
+                for plug_skills in sorted(plugins_root.glob("*/skills")):
+                    if plug_skills.is_dir():
+                        sources.append(nested(plug_skills, skip_symlinks=False))
+        for ws_dir in (".agents", ".agent", "_agents", "_agent"):
+            sources.append(nested(Path(cwd) / ws_dir / "skills", skip_symlinks=False))
+        return sources
     if rt in ("openclaw", "open-claw"):
         # OpenClaw skill precedence (docs.openclaw.ai): <workspace>/skills (per-agent)
         # > ~/.agents/skills (machine-shared) > ~/.openclaw/skills (managed/local).

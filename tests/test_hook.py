@@ -760,3 +760,378 @@ def test_claude_main_keeps_empty_stdout(monkeypatch, capsys):
     })))
     tf_hook.main()
     assert capsys.readouterr().out == ""
+
+
+# ---------- Google Antigravity Skill usage (PostToolUse read_file / view_file / run_command) ----------
+
+@pytest.mark.parametrize("tool,arg_key,path,expected", [
+    ("read_file", "Path", "/Users/alice/.agents/skills/agent-iter-craft/SKILL.md", "agent-iter-craft"),
+    ("read_file", "Path", "/Users/alice/.gemini/config/skills/pr-gate/SKILL.md", "pr-gate"),
+    ("read_file", "Path", "/Users/alice/.gemini/config/plugins/chrome-devtools-plugin/skills/chrome-devtools/SKILL.md", "chrome-devtools"),
+    ("read_file", "Path", "/Users/alice/Develop/auto-pr/.agents/skills/pr-review/SKILL.md", "pr-review"),
+    ("read_file", "Path", "/Users/alice/.gemini/antigravity/worktrees/pod/ep03/.agents/skills/podcast-craft/SKILL.md", "podcast-craft"),
+    ("read_file", "Path", "/Users/alice/repo/.agent/skills/ws-a/SKILL.md", "ws-a"),
+    ("read_file", "Path", "/Users/alice/repo/_agents/skills/ws-b/SKILL.md", "ws-b"),
+    ("read_file", "Path", "/Users/alice/repo/_agent/skills/ws-c/SKILL.md", "ws-c"),
+    ("view_file", "AbsolutePath", "/Users/alice/.agents/skills/ui-guard/SKILL.md", "ui-guard"),
+    ("read_file", "Path", "/Users/alice/My Projects/repo/.agents/skills/spaced-skill/SKILL.md", "spaced-skill"),
+])
+def test_antigravity_posttooluse_read_file_extracts_installed_skills(tool, arg_key, path, expected):
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-skill-1",
+        "toolCall": {"id": "c1", "name": tool, "args": {arg_key: path}},
+    })
+    assert a[a.index("--step") + 1] == f"tool done: {tool}"
+    assert a[a.index("--skill") + 1] == expected
+
+
+def test_antigravity_posttooluse_read_file_prefers_frontmatter_name(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "dir_with_underscore"
+    skill_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: canonical-slug\ndescription: demo\n---\n", encoding="utf-8")
+
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-skill-2",
+        "toolCall": {"id": "c2", "name": "read_file", "args": {"Path": str(skill_md)}},
+    })
+    assert a[a.index("--skill") + 1] == "canonical-slug"
+
+
+@pytest.mark.parametrize("payload", [
+    # Built-in Antigravity skills are explicitly excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-1",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.gemini/antigravity/builtin/skills/agy-customizations/SKILL.md"}},
+    },
+    # Archived skills excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-2",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.agents/skills/.archive/old-skill/SKILL.md"}},
+    },
+    # Stray repo-root SKILL.md excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-3",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/Develop/tranfu-agents-app/SKILL.md"}},
+    },
+    # Non-standard docs/skills path excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-4",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/repo/docs/skills/fake/SKILL.md"}},
+    },
+    # Editing/writing SKILL.md is not skill usage
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-5",
+        "toolCall": {"name": "edit_file", "args": {"Path": "/Users/alice/.agents/skills/agent-iter-craft/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-6",
+        "toolCall": {"name": "write_file", "args": {"Path": "/Users/alice/.agents/skills/agent-iter-craft/SKILL.md"}},
+    },
+    # Errored read_file is not counted
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-7",
+        "error": "file not found",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.agents/skills/agent-iter-craft/SKILL.md"}},
+    },
+    # Built-in skill via run_command excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-8",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.gemini/antigravity/builtin/skills/conversations/SKILL.md"}},
+    },
+    # Errored run_command excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-9",
+        "error": "exit status 1",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.agents/skills/agent-iter-craft/SKILL.md"}},
+    },
+    # Glob wildcard in run_command excluded
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-ex-10",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "ls ~/.agents/skills/*/SKILL.md"}},
+    },
+])
+def test_antigravity_posttooluse_excludes_builtin_archive_stray_edit_and_error(payload):
+    a = _args(payload)
+    assert "--skill" not in a
+
+
+def test_antigravity_skill_reporting_respects_disable_flag(monkeypatch):
+    monkeypatch.setenv("TF_REPORT_SKILLS", "0")
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-off-1",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/.agents/skills/agent-iter-craft/SKILL.md"}},
+    })
+    assert "--skill" not in a
+
+
+@pytest.mark.parametrize("cmd,expected", [
+    ("cat ~/.agents/skills/agent-iter-craft/SKILL.md", "agent-iter-craft"),
+    ('head -n 30 "$HOME/.gemini/config/skills/pr-gate/SKILL.md"', "pr-gate"),
+    ("sed -n '1,40p' .agents/skills/local-guide/SKILL.md", "local-guide"),
+    ("cat /Users/alice/.gemini/config/plugins/chrome-devtools-plugin/skills/chrome-devtools/SKILL.md", "chrome-devtools"),
+    ("ls -la & cat ~/.agents/skills/foo/SKILL.md", "foo"),
+    ("cat ~/.agents/skills/foo/SKILL.md 2>&1", "foo"),
+    ("cat <.agents/skills/foo/SKILL.md", "foo"),
+])
+def test_antigravity_posttooluse_run_command_extracts_single_skill(cmd, expected):
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-cmd-1",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+    })
+    assert a[a.index("--step") + 1] == "tool done: run_command"
+    assert a[a.index("--skill") + 1] == expected
+
+
+def test_antigravity_main_run_command_multiple_skills_reports_all_and_emits_protojson(monkeypatch, capsys):
+    reported = []
+    monkeypatch.setattr(tf_hook, "_run_report", lambda rargs, **kw: reported.append(rargs))
+    monkeypatch.setattr(tf_hook, "_heartbeat_action", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_spawn_selfupdate", lambda _d: None)
+
+    payload = {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-multi-1",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": (
+                    "cat ~/.agents/skills/alpha-skill/SKILL.md "
+                    "~/.gemini/antigravity/builtin/skills/conversations/SKILL.md "
+                    ".agents/skills/beta-skill/SKILL.md"
+                ),
+            },
+        },
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    tf_hook.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+    assert len(reported) == 2
+    assert reported[0][reported[0].index("--skill") + 1] == "alpha-skill"
+    assert reported[0][reported[0].index("--step") + 1] == "tool done: run_command"
+    assert reported[1][reported[1].index("--skill") + 1] == "beta-skill"
+    assert reported[1][reported[1].index("--session") + 1] == "conv-multi-1"
+
+
+@pytest.mark.parametrize("payload", [
+    # P1-1: mid-segment directory names ending with _agents / .agents must NOT match
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-bnd-1",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/Develop/my_agents/skills/bar/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-bnd-2",
+        "toolCall": {"name": "read_file", "args": {"Path": "/Users/alice/foo.agents/skills/bar/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-bnd-3",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat /Users/alice/Develop/my_agents/skills/bar/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-bnd-4",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat /Users/alice/foo.agents/skills/bar/SKILL.md"}},
+    },
+    # Unmatched-quote fallback must also enforce left boundary
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-bnd-5",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat 'unclosed /Users/alice/Develop/my_agents/skills/bar/SKILL.md"}},
+    },
+    # P1-4: non-read commands referencing SKILL.md must NOT be counted
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-1",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "rm ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-2",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "ls -la ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-3",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git diff ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-4",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo '# x' >> ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-5",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "sed -i '' 's/a/b/' ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-6",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "sed --in-place 's/a/b/' ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-7",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a > ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-8",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a >>~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-9",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "mv ~/.agents/skills/foo/SKILL.md /tmp/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-10",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cp ~/.agents/skills/foo/SKILL.md /tmp/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-11",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "touch ~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-12",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "stat ~/.agents/skills/foo/SKILL.md"}},
+    },
+    # Unspaced output redirections, sed write flag, and backgrounded non-read commands
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-13",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a>~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-14",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a>>~/.agents/skills/foo/SKILL.md"}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-15",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": 'sed -n "1,10w ~/.agents/skills/foo/SKILL.md" a.txt'}},
+    },
+    {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-nonread-16",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat a & rm ~/.agents/skills/foo/SKILL.md"}},
+    },
+])
+def test_antigravity_posttooluse_rejects_midsegment_and_nonread_commands(payload):
+    a = _args(payload)
+    assert "--skill" not in a
+
+
+def test_antigravity_run_command_chained_mixed_only_counts_read_subcommand():
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-chain-1",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": (
+                    "ls -la ~/.agents/skills/codebase-slim/SKILL.md && "
+                    "FOO=1 env /bin/head -n 5 ~/.gemini/config/skills/pr-gate/SKILL.md"
+                ),
+            },
+        },
+    })
+    assert a[a.index("--skill") + 1] == "pr-gate"
+
+
+def test_antigravity_run_command_quoted_spaced_path_reads_frontmatter(tmp_path):
+    skill_dir = tmp_path / "My Projects" / ".agents" / "skills" / "dir_a"
+    skill_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: custom-spaced\ndescription: demo\n---\n", encoding="utf-8")
+
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-space-1",
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": f'cat "{skill_md}"'},
+        },
+    })
+    assert a[a.index("--skill") + 1] == "custom-spaced"
+
+
+def test_antigravity_run_command_stdin_redirection_reads_frontmatter(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "dir_redir"
+    skill_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: from-stdin-redir\ndescription: demo\n---\n", encoding="utf-8")
+
+    a = _args({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-stdin-1",
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": f"cat <{skill_md}"},
+        },
+    })
+    assert a[a.index("--skill") + 1] == "from-stdin-redir"
+
+
+def test_antigravity_main_subagent_multi_skill_preserves_parent_and_computes_once(monkeypatch, capsys):
+    reported = []
+    calls = []
+    orig_fn = tf_hook._antigravity_skills
+
+    def spy_agy_skills(d, ev, tool):
+        calls.append((ev, tool))
+        return orig_fn(d, ev, tool)
+
+    monkeypatch.setattr(tf_hook, "_antigravity_skills", spy_agy_skills)
+    monkeypatch.setattr(tf_hook, "_run_report", lambda rargs, **kw: reported.append(rargs))
+    monkeypatch.setattr(tf_hook, "_heartbeat_action", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tf_hook, "_spawn_selfupdate", lambda _d: None)
+
+    payload = {
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-child-99",
+        "rootConversationId": "conv-root-1",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": (
+                    "cat ~/.agents/skills/alpha-skill/SKILL.md "
+                    "~/.agents/skills/beta-skill/SKILL.md"
+                ),
+            },
+        },
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    tf_hook.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+    assert len(calls) == 1
+    assert len(reported) == 2
+    assert reported[0][reported[0].index("--skill") + 1] == "alpha-skill"
+    assert reported[0][reported[0].index("--session") + 1] == "conv-child-99"
+    assert reported[0][reported[0].index("--parent") + 1] == "conv-root-1"
+    assert reported[1][reported[1].index("--skill") + 1] == "beta-skill"
+    assert reported[1][reported[1].index("--session") + 1] == "conv-child-99"
+    assert reported[1][reported[1].index("--parent") + 1] == "conv-root-1"

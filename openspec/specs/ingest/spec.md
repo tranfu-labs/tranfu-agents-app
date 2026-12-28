@@ -67,14 +67,22 @@
     JSON/调用边界破损或超过读取上限时必须静默跳过;现有开关、长度、去重与失败静默规则保持不变。
     该链路不得提供或执行批量历史回填,也不得主动遍历未被当前 hook 指向的历史 session;旧会话被续聊后
     因正常结束事件重扫完整 rollout 而自然补记属于允许行为,无需引入持久化游标或升级截止点。
-14. **turn heartbeat 为可丢弃的纯 running 事件。** Claude Code / Codex 的 shim 可在
+14. **Antigravity Skill 使用采集走 `PostToolUse` 实时解析。** Antigravity 没有专用 `Skill` 工具,模型激活
+    Skill 时会调用 `read_file` / `view_file` 或 `run_command` 读取对应 `SKILL.md`。`tf_hook.py` 仅在
+    Antigravity `PostToolUse` 且 `error` 为空、`TF_REPORT_SKILLS != 0` 时,从 `read_file`/`view_file` 的路径参数或
+    `run_command` 的命令字符串中匹配已安装 Skill 目录(`.gemini/config/skills`、`.gemini/(config|antigravity)/plugins/*/skills`、
+    `(.agents|.agent|_agents|_agent)/skills`,根目录段须位于路径分隔符或词边界,允许 1 层分类目录)下的 `SKILL.md`,best-effort 读取本机 YAML frontmatter
+    `name:`(与 `tf_profile.py` 同口径,失败回退目录名)作为 `--skill` 上报;单条 `run_command` 命中多个不同 Skill 时
+    首个随主事件上报,其余补充上报(subagent 会话下补充上报同样携带 `--parent`)。`run_command` 须按 shell 分隔符(`&&`/`||`/`;`/`|`/`&`/`\n`,保留 `>&`/`&>`/`<&` 重定向)拆分子命令并经 `shlex.split` 解析(支持含空格引号路径,引号不匹配时回退正则),仅当子命令前导可执行文件(剥离前导环境变量与 `env`、取 basename)属于显式只读白名单(`cat`/`head`/`tail`/`less`/`more`/`bat`/`nl`/`sed`/`awk`)、且不含 `sed` 原地修改(`-i`/`--in-place`)与指向 `SKILL.md` 的输出重定向(`>`/`>>`)时才采集。Antigravity 内置 Skill(`builtin/skills/`)、归档目录(`.archive/`)、普通仓库散落
+    `SKILL.md`、非路径边界目录(如 `my_agents`/`foo.agents`)、`rm`/`mv`/`cp`/`touch`/`ls`/`stat`/`git diff`/`echo ... >>` 等非读命令、`edit_file`/`write_file` 等编辑类工具及执行失败调用一律不计入;不得上报文件路径、命令正文或文件内容。
+15. **turn heartbeat 为可丢弃的纯 running 事件。** Claude Code / Codex 的 shim 可在
     `UserPromptSubmit` / `PreToolUse` 后启动按 session 隔离的 detached 心跳器,以既有事件协议发送
     `status=running`;周期 heartbeat 使用客户端 `tf_report.py --no-spool` 路径,失败时直接丢弃当前轮,
     不得进入共享 spool,以免断网期间挤掉 `done`、`error` 或 skill 事件。`Stop` / `SessionEnd` 仍由
     hook 发送正常终态,心跳器收到 drain 后不得再开新 heartbeat;宿主消失或 TTL 兜底退出时只发送一次
     `status=idle` 关段,不得制造 error 质量计数。该心跳器失败、退出或清理状态文件都必须静默,不得阻塞
     使用者 agent。
-15. **turn heartbeat 生命周期必须有界。** hook 派生 start/stop helper 前记录本机请求顺序时间；terminal stop
+16. **turn heartbeat 生命周期必须有界。** hook 派生 start/stop helper 前记录本机请求顺序时间；terminal stop
     留下短期 tombstone，请求时间不晚于 terminal 的迟到 start 不得重开 generation，更晚的新 prompt/tool 可正常重启。
     daemon 只有在真实 `UserPromptSubmit` / `PreToolUse` start 时才可把可信活动硬截止延至当前时间后
     `TF_HEARTBEAT_MAX_SILENCE_SECONDS`（默认 14400 秒）；owner 存活和 daemon 软 lease 自续不得移动硬截止。

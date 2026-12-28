@@ -5,6 +5,8 @@ export const RT: Record<string, string> = {
   'claude-code': 'Claude Code',
   'claude-desktop': 'Claude Desktop',
   codex: 'Codex',
+  antigravity: 'Antigravity',
+  agy: 'Antigravity',
   'open-claw': 'Open Claw',
   hermes: 'Hermes',
   dsh: 'DSH',
