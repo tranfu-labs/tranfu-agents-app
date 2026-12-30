@@ -100,9 +100,10 @@
     `_heartbeat_pending_lock` 内合并/清理批内 pending 变更，并按需触发一次 state dirty。
 18. **客户端 spool 补发必须防重放风暴与死循环。** `shims/tf_report.py` 在 POSIX 上使用非阻塞 `spool.flush.lock`
     确保同一时刻最多一个进程执行 flush，并用短超时 `spool.io.lock` 仅包裹本地文件读写（绝不跨网络持有），防止
-    覆盖并发新追加的事件。flush 须受分批上限（默认 50 条）与总时间预算（默认 3.5s，低于 hook 8s 超时）约束，
-    每消费一批即原子截断已消费前缀；优先调用 `POST /v1/events/batch`，遇到旧服务端 `404/405` 时自动降级为
-    HTTP Keep-Alive 单条 `POST /v1/events`；坏 JSON 与服务端永久失败（`400/403/413`）直接消费跳过以防毒丸卡死。
+    覆盖并发新追加的事件。flush 须受分批上限（默认 50 条）、flush 时间预算（默认 2.5s）与单次调用总墙钟预算
+    （默认 6.0s，低于 hook 8s 超时）约束，每消费一批即原子截断已消费前缀；优先调用 `POST /v1/events/batch`，
+    遇到旧服务端 `404/405` 或整批 `413` 时自动降级为 HTTP Keep-Alive 单条 `POST /v1/events`；坏 JSON 与服务端
+    永久失败（`400/403/413`）直接消费跳过以防毒丸卡死。
 
 ## 签发端点防爆破(SHOULD)
 - `POST /v1/enroll`(凭 `TF_KEY` 签发持久 per-operator token)应纳入与管理接口同类的按 IP 速率限制

@@ -59,6 +59,8 @@ _RECONNECT_ERRORS = (
     ConnectionResetError,
     ConnectionAbortedError,
     ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
+    ssl.SSLSyscallError,
 )
 
 
@@ -324,10 +326,15 @@ class _KeepAlivePoster:
                 if resp.will_close:
                     self.close()
                 if status in (307, 308) and location:
+                    target_url = urllib.parse.urljoin(self.server + endpoint, location)
+                    target_scheme = urllib.parse.urlsplit(target_url).scheme.lower()
+                    if target_scheme not in ("http", "https") or (
+                        self.scheme == "https" and target_scheme != "https"
+                    ):
+                        return status
                     redir_timeout = self._effective_timeout(timeout, deadline)
                     if redir_timeout <= 0:
                         return None
-                    target_url = urllib.parse.urljoin(self.server + endpoint, location)
                     return self._post_via_urlopen(target_url, body, _headers(), redir_timeout)
                 return status
             except _RECONNECT_ERRORS:
