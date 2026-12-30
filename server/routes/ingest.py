@@ -279,19 +279,29 @@ def _prepare_event(e, read_auth_ok):
     from server.config import MAX_CONTENT, MAX_META, PROFILE_KEYS, SENSITIVE_KEYS
     if not isinstance(e, dict):
         raise HTTPException(400, "event must be a JSON object")
-    if not all(e.get(k) for k in ("operator", "runtime", "status")):
-        raise HTTPException(400, "operator, runtime, session_id, status are required")
+    for k in ("operator", "runtime", "status"):
+        v = e.get(k)
+        if not isinstance(v, str) or not v.strip():
+            raise HTTPException(400, "operator, runtime, session_id, status are required")
     skill_name = _skill_use_name(e.get("skill"))
     skill_mode = _skill_mode(e.get("skill_mode"))
-    if not e.get("session_id"):
+    sid_raw = e.get("session_id")
+    if sid_raw is not None and not isinstance(sid_raw, str):
+        raise HTTPException(400, "session_id must be a string")
+    if not sid_raw or not sid_raw.strip():
         if skill_name:
             return {"skill_ignored": True}
         raise HTTPException(400, "operator, runtime, session_id, status are required")
+    for k in ("agent", "parent_session_id", "v", "task", "current_step",
+              "model", "ts", "input", "output", "shim_version"):
+        v = e.get(k)
+        if v is not None and not isinstance(v, str):
+            raise HTTPException(400, f"{k} must be a string")
     recv_dt = now_utc()                            # server-authoritative time (§6)
     recv = recv_dt.isoformat()
     day = stats_day_for(recv_dt)
     ts = e.get("ts") or recv
-    sid = e["session_id"]
+    sid = sid_raw
     status, step = e["status"], e.get("current_step")
 
     # §5 read-side auth gate: drop sensitive fields unless read access is protected
@@ -494,37 +504,42 @@ async def ingest_events_batch(request: Request, x_tf_key: str = Header(default="
     rejected = 0
     results = []
     with app._lock, closing(db()) as conn:
-        for i, raw_item in enumerate(events):
-            try:
-                prepared = _prepare_event(raw_item, app.READ_AUTH_OK)
-            except HTTPException as exc:
-                rejected += 1
-                results.append({
-                    "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
-                })
-                continue
-            if prepared["skill_ignored"]:
-                accepted += 1
-                results.append({"index": i, "ok": True, "logged": False, "skill_ignored": True})
-                continue
-            sp = f"item_{i}"
-            conn.execute(f"SAVEPOINT {sp}")
-            try:
-                res, dirty = _ingest_one_in_tx(conn, prepared, x_tf_token, pending_overlay)
-            except HTTPException as exc:
-                conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute("BEGIN")
+        try:
+            for i, raw_item in enumerate(events):
+                try:
+                    prepared = _prepare_event(raw_item, app.READ_AUTH_OK)
+                except HTTPException as exc:
+                    rejected += 1
+                    results.append({
+                        "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
+                    })
+                    continue
+                if prepared["skill_ignored"]:
+                    accepted += 1
+                    results.append({"index": i, "ok": True, "logged": False, "skill_ignored": True})
+                    continue
+                sp = f"item_{i}"
+                conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    res, dirty = _ingest_one_in_tx(conn, prepared, x_tf_token, pending_overlay)
+                except HTTPException as exc:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    rejected += 1
+                    results.append({
+                        "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
+                    })
+                    continue
                 conn.execute(f"RELEASE SAVEPOINT {sp}")
-                rejected += 1
-                results.append({
-                    "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
-                })
-                continue
-            conn.execute(f"RELEASE SAVEPOINT {sp}")
-            accepted += 1
-            if dirty:
-                any_dirty = True
-            results.append({"index": i, **res})
-        conn.commit()
+                accepted += 1
+                if dirty:
+                    any_dirty = True
+                results.append({"index": i, **res})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         _commit_pending_overlay(pending_overlay)
     if any_dirty:
         _mark_state_dirty()

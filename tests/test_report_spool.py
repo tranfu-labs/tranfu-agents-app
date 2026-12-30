@@ -1,11 +1,15 @@
 """客户端 shims/tf_report.py spool 双锁、批量补发、Keep-Alive 降级与并发压测。"""
+import fcntl
 import http.server
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -21,7 +25,7 @@ class _MockCollectorServer:
 
     def __init__(self, *, support_batch=True, batch_status=200,
                  single_status_fn=None, delay_sec=0.0, drop_after=0,
-                 path_prefix="", on_batch_hook=None):
+                 path_prefix="", on_batch_hook=None, redirect_308_to=None):
         self.support_batch = support_batch
         self.batch_status = batch_status
         self.single_status_fn = single_status_fn
@@ -29,6 +33,7 @@ class _MockCollectorServer:
         self.drop_after = drop_after
         self.path_prefix = path_prefix.rstrip("/")
         self.on_batch_hook = on_batch_hook
+        self.redirect_308_to = redirect_308_to
 
         self.lock = threading.Lock()
         self.received_events = []
@@ -62,6 +67,13 @@ class _MockCollectorServer:
                     return
                 if parent.delay_sec > 0:
                     time.sleep(parent.delay_sec)
+                if parent.redirect_308_to:
+                    self.send_response(308)
+                    self.send_header("Location", parent.redirect_308_to + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    return
 
                 batch_path = parent.path_prefix + "/v1/events/batch"
                 single_path = parent.path_prefix + "/v1/events"
@@ -267,19 +279,32 @@ def test_flush_budget_stops_and_preserves_progress_without_replay(tmp_path, monk
     monkeypatch.setattr(tf_report, "BATCH_SIZE", 2)
     monkeypatch.setattr(tf_report, "FLUSH_BUDGET", 0.15)
 
-    srv = _MockCollectorServer(support_batch=True, delay_sec=0.12)
+    real_consume = tf_report._consume_spool_prefix
+    consume_calls = [0]
+
+    def slow_after_first_consume(lines):
+        ok = real_consume(lines)
+        consume_calls[0] += 1
+        if consume_calls[0] == 1:
+            # Deterministically expire FLUSH_BUDGET right after batch 1 commits
+            time.sleep(0.18)
+        return ok
+
+    monkeypatch.setattr(tf_report, "_consume_spool_prefix", slow_after_first_consume)
+
+    srv = _MockCollectorServer(support_batch=True)
     try:
-        tf_report._flush_spool(srv.url)
-        # Should have sent 1-2 batches (not all 3), and truncated what was sent
-        assert 1 <= srv.batch_requests <= 2
+        assert tf_report._flush_spool(srv.url) == "budget"
+        assert srv.batch_requests == 1
         sent_first = [e["session_id"] for e in srv.received_events]
+        assert sent_first == ["slow-0", "slow-1"]
         assert spool.exists()
         remaining = spool.read_text(encoding="utf-8").splitlines()
-        assert len(remaining) == 6 - len(sent_first)
+        assert len(remaining) == 4
 
         # Next flush finishes the rest with ZERO duplicate replay
-        monkeypatch.setattr(tf_report, "FLUSH_BUDGET", 3.5)
-        tf_report._flush_spool(srv.url)
+        monkeypatch.setattr(tf_report, "FLUSH_BUDGET", 2.5)
+        assert tf_report._flush_spool(srv.url) == "ok"
         assert not spool.exists()
         all_sent = [e["session_id"] for e in srv.received_events]
         assert all_sent == [f"slow-{i}" for i in range(6)]
@@ -354,3 +379,287 @@ def test_no_spool_flag_never_flushes_or_appends(tmp_path, monkeypatch):
     lines = spool.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     assert json.loads(lines[0])["session_id"] == "keep-0"
+
+
+def test_blackhole_server_finishes_under_8s_and_spools_current_event(tmp_path, monkeypatch):
+    """Under a blackhole TCP server that accepts connections and never replies,
+    main() must finish well below the 8s hook kill timeout and persist the
+    current event to spool."""
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(5)
+    port = srv_sock.getsockname()[1]
+    accepted = []
+    stop_ev = threading.Event()
+
+    def _accept_loop():
+        srv_sock.settimeout(0.1)
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv_sock.accept()
+                accepted.append(c)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    t = threading.Thread(target=_accept_loop, daemon=True)
+    t.start()
+
+    try:
+        spool = tmp_path / "spool.ndjson"
+        _write_spool(spool, [_make_ev(0, "old-backlog")])
+        monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+        monkeypatch.setattr(tf_report, "FLUSH_BUDGET", 0.4)
+        monkeypatch.setattr(tf_report, "BATCH_TIMEOUT", 0.4)
+        monkeypatch.setattr(tf_report, "TOTAL_BUDGET", 1.2)
+        monkeypatch.setattr(tf_report, "TIMEOUT", 5)
+        monkeypatch.setenv("TF_SERVER", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("TF_OPERATOR", "alice")
+        monkeypatch.setenv("TF_RUNTIME", "codex")
+        monkeypatch.setattr(sys, "argv", [
+            "tf_report.py", "--status", "done", "--step", "finished", "--session", "live-bh",
+        ])
+
+        t0 = time.monotonic()
+        tf_report.main()
+        elapsed = time.monotonic() - t0
+
+        # Flush aborted as unreachable in ~0.4s -> main() skipped _post (which had TIMEOUT=5)!
+        assert elapsed < 2.0
+        sessions = [
+            json.loads(ln)["session_id"] for ln in spool.read_text(encoding="utf-8").splitlines()
+        ]
+        assert sessions == ["old-backlog-0", "live-bh"]
+    finally:
+        stop_ev.set()
+        srv_sock.close()
+        for c in accepted:
+            try:
+                c.close()
+            except Exception:
+                pass
+        t.join(timeout=1)
+
+
+def test_consume_spool_prefix_lock_timeout_returns_false_and_stops_replay(tmp_path, monkeypatch):
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [_make_ev(i, "lk") for i in range(4)])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+    monkeypatch.setattr(tf_report, "BATCH_SIZE", 2)
+    monkeypatch.setattr(tf_report, "IO_LOCK_TIMEOUT", 0.05)
+
+    lock_file = tmp_path / "spool.io.lock"
+    holder = {"fh": None}
+
+    def on_batch(req_no):
+        if req_no == 1:
+            # Acquire spool.io.lock while batch 1 is in flight so _consume_spool_prefix times out
+            fh = open(lock_file, "a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder["fh"] = fh
+
+    srv = _MockCollectorServer(support_batch=True, on_batch_hook=on_batch)
+    try:
+        status = tf_report._flush_spool(srv.url)
+        assert status == "io_locked"
+        # Must stop after batch 1 instead of looping and replaying batch 1!
+        assert srv.batch_requests == 1
+        # Direct call while lock is held also returns False
+        assert tf_report._consume_spool_prefix(["dummy"]) is False
+    finally:
+        if holder["fh"] is not None:
+            fcntl.flock(holder["fh"].fileno(), fcntl.LOCK_UN)
+            holder["fh"].close()
+        srv.close()
+
+
+def test_keep_alive_poster_proxy_and_308_redirect_fallback(tmp_path, monkeypatch):
+    # Part A: proxy detected -> falls back to urllib.request.urlopen
+    calls = []
+
+    class _DummyResp:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": "http://proxy.local:8080"})
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda req, timeout=None: (calls.append((req.full_url, timeout)), _DummyResp())[1],
+    )
+    poster = tf_report._KeepAlivePoster("http://collector.example.com:8788")
+    code = poster.post_json("/v1/events/batch", {"events": []}, 2.0, deadline=time.monotonic() + 2.0)
+    assert code == 200
+    assert len(calls) == 1
+    assert calls[0][0] == "http://collector.example.com:8788/v1/events/batch"
+
+    # Part B: 308 redirect -> falls back to real urlopen and delivers to target server
+    monkeypatch.undo()
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [_make_ev(i, "redir") for i in range(3)])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+
+    target_srv = _MockCollectorServer(support_batch=True)
+    redir_srv = _MockCollectorServer(support_batch=True, redirect_308_to=target_srv.url)
+    try:
+        tf_report._flush_spool(redir_srv.url)
+        assert not spool.exists()
+        assert [e["session_id"] for e in target_srv.received_events] == [
+            "redir-0", "redir-1", "redir-2",
+        ]
+    finally:
+        redir_srv.close()
+        target_srv.close()
+
+
+def test_keep_alive_poster_reconnects_on_ssl_eof_error(monkeypatch):
+    class _BrokenSSLConn:
+        timeout = 2.0
+        sock = None
+
+        def request(self, *a, **kw):
+            raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+
+        def close(self):
+            pass
+
+    class _GoodResp:
+        status = 200
+        will_close = False
+
+        def read(self):
+            return b'{"ok":true}'
+
+    class _GoodConn:
+        timeout = 2.0
+        sock = None
+
+        def request(self, *a, **kw):
+            pass
+
+        def getresponse(self):
+            return _GoodResp()
+
+        def close(self):
+            pass
+
+    connect_calls = []
+    poster = tf_report._KeepAlivePoster("https://collector.example.com")
+    poster._conn = _BrokenSSLConn()
+    monkeypatch.setattr(poster, "_needs_proxy", lambda: False)
+    monkeypatch.setattr(
+        poster, "_connect",
+        lambda timeout: (connect_calls.append(timeout), _GoodConn())[1],
+    )
+    status = poster.post_json("/v1/events/batch", {"events": []}, 2.0, deadline=time.monotonic() + 2.0)
+    assert status == 200
+    assert len(connect_calls) == 1
+    poster.close()
+
+
+def test_old_server_405_fallback_uses_keep_alive(tmp_path, monkeypatch):
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [_make_ev(i, "m405") for i in range(4)])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+
+    srv = _MockCollectorServer(support_batch=True, batch_status=405)
+    try:
+        tf_report._flush_spool(srv.url)
+        assert not spool.exists()
+        assert srv.single_requests == 4
+        assert srv.connections_opened == 1
+        assert [e["session_id"] for e in srv.received_events] == [f"m405-{i}" for i in range(4)]
+    finally:
+        srv.close()
+
+
+def test_batch_413_falls_back_to_single_and_skips_oversized_single_413(tmp_path, monkeypatch):
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [
+        _make_ev(0, "ok"),
+        _make_ev(1, "huge413"),
+        _make_ev(2, "ok"),
+    ])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+
+    def single_fn(ev):
+        return 413 if ev["session_id"].startswith("huge413") else 200
+
+    srv = _MockCollectorServer(support_batch=True, batch_status=413, single_status_fn=single_fn)
+    try:
+        tf_report._flush_spool(srv.url)
+        assert not spool.exists()
+        assert [e["session_id"] for e in srv.received_events] == ["ok-0", "ok-2"]
+    finally:
+        srv.close()
+
+
+def test_401_auth_failure_aborts_and_preserves_spool_in_batch_and_single(tmp_path, monkeypatch):
+    # Case 1: batch 401
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [_make_ev(i, "auth") for i in range(3)])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+
+    srv1 = _MockCollectorServer(support_batch=True, batch_status=401)
+    try:
+        assert tf_report._flush_spool(srv1.url) == "unreachable"
+        assert len(spool.read_text(encoding="utf-8").splitlines()) == 3
+    finally:
+        srv1.close()
+
+    # Case 2: single fallback 401
+    srv2 = _MockCollectorServer(support_batch=False, single_status_fn=lambda ev: 401)
+    try:
+        assert tf_report._flush_spool(srv2.url) == "unreachable"
+        assert len(spool.read_text(encoding="utf-8").splitlines()) == 3
+    finally:
+        srv2.close()
+
+
+def test_concurrent_append_triggering_spool_max_trim_aligns_prefix_offset(tmp_path, monkeypatch):
+    spool = tmp_path / "spool.ndjson"
+    _write_spool(spool, [_make_ev(i, "trim") for i in range(4)])
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+    monkeypatch.setattr(tf_report, "SPOOL_MAX", 4)
+    monkeypatch.setattr(tf_report, "BATCH_SIZE", 3)
+
+    def on_batch(req_no):
+        if req_no == 1:
+            # While batch [trim-0, trim-1, trim-2] is in flight, append trim-4 and trim-5.
+            # SPOOL_MAX=4 trims spool to [trim-2, trim-3, trim-4, trim-5].
+            tf_report._spool_append(_make_ev(4, "trim"))
+            tf_report._spool_append(_make_ev(5, "trim"))
+
+    srv = _MockCollectorServer(support_batch=True, on_batch_hook=on_batch)
+    try:
+        tf_report._flush_spool(srv.url)
+        assert not spool.exists()
+        # trim-2 must be dropped by offset alignment (not replayed!), and trim-3/4/5 all delivered.
+        assert [e["session_id"] for e in srv.received_events] == [
+            "trim-0", "trim-1", "trim-2", "trim-3", "trim-4", "trim-5",
+        ]
+    finally:
+        srv.close()
+
+
+def test_file_lock_unacquired_body_exception_does_not_double_yield(tmp_path):
+    lock_file = tmp_path / "contention.lock"
+    fh = open(lock_file, "a+")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(ValueError, match="caller boom"):
+            with tf_report._file_lock(str(lock_file), blocking=False) as acquired:
+                assert acquired is False
+                raise ValueError("caller boom")
+    finally:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()

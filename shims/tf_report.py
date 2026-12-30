@@ -24,9 +24,11 @@ import contextlib
 import http.client
 import json
 import os
+import ssl
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -39,20 +41,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 PROTOCOL_VERSION = "0.1"
 TIMEOUT = 5                                    # §3 short timeout
-BATCH_TIMEOUT = 3.0                            # single batch POST timeout cap
+BATCH_TIMEOUT = 2.5                            # single batch POST timeout cap
 SPOOL = os.path.join(os.path.expanduser("~/.tranfu"), "spool.ndjson")
 SPOOL_MAX = 1000                               # §3 bounded spool (lines)
 BATCH_SIZE = 50                                # max events per batch POST
 BATCH_MAX_BYTES = 900 * 1024                   # stay safely below server 1 MiB limit
-FLUSH_BUDGET = 3.5                             # total flush time budget (< 8s hook timeout)
+FLUSH_BUDGET = 2.5                             # total flush time budget
+TOTAL_BUDGET = 6.0                             # total wall-clock budget (< 8s hook timeout)
 IO_LOCK_TIMEOUT = 0.5                          # short lock timeout for spool file I/O
 _PERMANENT_ITEM_ERRORS = (400, 403, 413)
 _RECONNECT_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
     http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
     BrokenPipeError,
     ConnectionResetError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
 )
 
 
@@ -64,12 +70,14 @@ def _headers():
     return h
 
 
-def _post(server, payload):
+def _post(server, payload, timeout=TIMEOUT):
     """One best-effort POST. Returns True on success, False otherwise."""
+    if timeout <= 0:
+        return False
     req = urllib.request.Request(server + "/v1/events", data=json.dumps(payload).encode(),
                                  headers=_headers(), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT):
+        with urllib.request.urlopen(req, timeout=timeout):
             return True
     except Exception:
         return False
@@ -107,10 +115,10 @@ def _file_lock(path, blocking=False, timeout=0.0):
                 time.sleep(0.005)
             except OSError:
                 break
-        yield acquired
     except Exception:
-        if not acquired:
-            yield False
+        acquired = False
+    try:
+        yield acquired
     finally:
         if fh is not None:
             if acquired:
@@ -176,20 +184,23 @@ def _spool_append(payload):
 
 def _consume_spool_prefix(consumed_raw_lines):
     """Remove the consumed prefix lines from SPOOL under spool.io.lock while
-    preserving any lines concurrently appended during network I/O."""
+    preserving any lines concurrently appended during network I/O.
+
+    Returns True when truncation succeeded (or spool is already empty), False on
+    lock timeout or I/O failure so the caller aborts instead of replaying."""
     if not consumed_raw_lines:
-        return
+        return True
     try:
         with _file_lock(_lock_path("spool.io.lock"), blocking=True, timeout=IO_LOCK_TIMEOUT) as ok:
             if not ok:
-                return
+                return False
             cur_lines = _read_spool_lines()
             if not cur_lines:
                 try:
                     os.unlink(SPOOL)
                 except FileNotFoundError:
                     pass
-                return
+                return True
             n = len(consumed_raw_lines)
             drop = 0
             if cur_lines[:n] == consumed_raw_lines:
@@ -203,8 +214,9 @@ def _consume_spool_prefix(consumed_raw_lines):
                         break
             if drop > 0:
                 _atomic_write_lines(SPOOL, cur_lines[drop:])
+            return True
     except Exception:
-        pass
+        return False
 
 
 def _select_batch(lines):
@@ -221,10 +233,12 @@ def _select_batch(lines):
 
 
 class _KeepAlivePoster:
-    """Stdlib HTTP/HTTPS Keep-Alive client supporting custom ports and path prefixes."""
+    """Stdlib HTTP/HTTPS Keep-Alive client supporting custom ports, path prefixes,
+    proxy detection, and 307/308 POST redirect fallback."""
 
     def __init__(self, server):
-        parsed = urllib.parse.urlsplit(server)
+        self.server = server.rstrip("/")
+        parsed = urllib.parse.urlsplit(self.server)
         self.scheme = (parsed.scheme or "http").lower()
         self.host = parsed.hostname or ""
         self.port = parsed.port
@@ -236,6 +250,40 @@ class _KeepAlivePoster:
             return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
+    def _needs_proxy(self):
+        proxies = urllib.request.getproxies()
+        if not proxies or not (proxies.get(self.scheme) or proxies.get("all")):
+            return False
+        hostport = f"{self.host}:{self.port}" if self.port else self.host
+        if urllib.request.proxy_bypass(hostport) or urllib.request.proxy_bypass(self.host):
+            return False
+        return True
+
+    @staticmethod
+    def _effective_timeout(timeout, deadline):
+        if deadline is None:
+            return timeout
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return 0.0
+        return min(timeout, rem)
+
+    @staticmethod
+    def _post_via_urlopen(url, body, hdrs, timeout):
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read()
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.read()
+            except Exception:
+                pass
+            return exc.code
+        except Exception:
+            return None
+
     def close(self):
         if self._conn is not None:
             try:
@@ -244,28 +292,43 @@ class _KeepAlivePoster:
                 pass
             self._conn = None
 
-    def post_json(self, endpoint, payload, timeout):
+    def post_json(self, endpoint, payload, timeout, deadline=None):
         if not self.host:
             return None
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if self._needs_proxy():
+            req_timeout = self._effective_timeout(timeout, deadline)
+            if req_timeout <= 0:
+                return None
+            return self._post_via_urlopen(self.server + endpoint, body, _headers(), req_timeout)
         hdrs = _headers()
         hdrs["Connection"] = "keep-alive"
         path = self.base_path + endpoint
         for attempt in range(2):
+            req_timeout = self._effective_timeout(timeout, deadline)
+            if req_timeout <= 0:
+                return None
             reused = self._conn is not None
             try:
                 if self._conn is None:
-                    self._conn = self._connect(timeout)
+                    self._conn = self._connect(req_timeout)
                 else:
-                    self._conn.timeout = timeout
+                    self._conn.timeout = req_timeout
                     if self._conn.sock is not None:
-                        self._conn.sock.settimeout(timeout)
+                        self._conn.sock.settimeout(req_timeout)
                 self._conn.request("POST", path, body=body, headers=hdrs)
                 resp = self._conn.getresponse()
                 resp.read()
                 status = resp.status
+                location = resp.getheader("Location") if status in (307, 308) else None
                 if resp.will_close:
                     self.close()
+                if status in (307, 308) and location:
+                    redir_timeout = self._effective_timeout(timeout, deadline)
+                    if redir_timeout <= 0:
+                        return None
+                    target_url = urllib.parse.urljoin(self.server + endpoint, location)
+                    return self._post_via_urlopen(target_url, body, _headers(), redir_timeout)
                 return status
             except _RECONNECT_ERRORS:
                 self.close()
@@ -281,7 +344,8 @@ class _KeepAlivePoster:
 def _flush_chunk_batch(poster, chunk, deadline):
     """Try sending valid dict events in chunk via POST /v1/events/batch.
 
-    Returns (consumed_count, should_stop, keep_batch_mode).
+    Returns (consumed_count, stop_reason, keep_batch_mode).
+    stop_reason is None, 'budget', or 'unreachable'.
     """
     valid = []
     for ln in chunk:
@@ -293,35 +357,35 @@ def _flush_chunk_batch(poster, chunk, deadline):
             valid.append(ev)
     if not valid:
         # Pure poison-pill chunk: consume immediately without hitting network.
-        return len(chunk), False, True
-    rem = deadline - time.monotonic()
-    if rem <= 0:
-        return 0, True, True
+        return len(chunk), None, True
+    if deadline - time.monotonic() <= 0:
+        return 0, "budget", True
     status = poster.post_json(
         "/v1/events/batch",
         {"events": valid},
-        timeout=min(BATCH_TIMEOUT, max(0.2, rem)),
+        timeout=BATCH_TIMEOUT,
+        deadline=deadline,
     )
     if status == 200:
         # 200 means every item was either accepted or permanently rejected (400/403).
-        return len(chunk), False, True
+        return len(chunk), None, True
     if status in (404, 405, 413):
         # Old server without batch endpoint (404/405) or oversized batch (413):
         # fall back to Keep-Alive single-event POST.
-        return 0, False, False
-    return 0, True, True
+        return 0, None, False
+    return 0, "unreachable", True
 
 
 def _flush_chunk_single(poster, chunk, deadline):
     """Fallback: send chunk one by one over a reused Keep-Alive connection.
 
-    Returns (consumed_count, should_stop).
+    Returns (consumed_count, stop_reason).
+    stop_reason is None, 'budget', or 'unreachable'.
     """
     consumed = 0
     for ln in chunk:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return consumed, True
+        if deadline - time.monotonic() <= 0:
+            return consumed, "budget"
         try:
             ev = json.loads(ln)
         except Exception:
@@ -333,66 +397,73 @@ def _flush_chunk_single(poster, chunk, deadline):
         status = poster.post_json(
             "/v1/events",
             ev,
-            timeout=min(TIMEOUT, max(0.2, rem)),
+            timeout=TIMEOUT,
+            deadline=deadline,
         )
         if status is not None and (200 <= status < 300 or status in _PERMANENT_ITEM_ERRORS):
             consumed += 1
         else:
-            return consumed, True
-    return consumed, False
+            return consumed, "unreachable"
+    return consumed, None
 
 
-def _flush_spool(server):
+def _flush_spool(server, deadline=None):
     """At-least-once bounded spool flush with non-blocking flusher lock,
-    batch-first delivery, Keep-Alive fallback, and atomic prefix truncation."""
+    batch-first delivery, Keep-Alive fallback, and atomic prefix truncation.
+
+    Returns status string: 'empty', 'locked', 'ok', 'budget', 'io_locked', or 'unreachable'.
+    """
     if not os.path.exists(SPOOL):
-        return
+        return "empty"
     try:
         with _file_lock(_lock_path("spool.flush.lock"), blocking=False) as flush_ok:
             if not flush_ok:
-                return
-            deadline = time.monotonic() + FLUSH_BUDGET
+                return "locked"
+            now = time.monotonic()
+            eff_deadline = min(deadline, now + FLUSH_BUDGET) if deadline is not None else now + FLUSH_BUDGET
             use_batch = True
             poster = _KeepAlivePoster(server)
             try:
-                while time.monotonic() < deadline:
+                while time.monotonic() < eff_deadline:
                     chunk = []
                     with _file_lock(
                         _lock_path("spool.io.lock"), blocking=True, timeout=IO_LOCK_TIMEOUT,
                     ) as io_ok:
                         if not io_ok:
-                            break
+                            return "io_locked"
                         lines = _read_spool_lines()
                         if not lines:
                             try:
                                 os.unlink(SPOOL)
                             except FileNotFoundError:
                                 pass
-                            break
+                            return "ok"
                         chunk = _select_batch(lines)
                     if not chunk:
-                        break
+                        return "ok"
                     if use_batch:
-                        consumed, should_stop, still_batch = _flush_chunk_batch(
-                            poster, chunk, deadline,
+                        consumed, stop_reason, still_batch = _flush_chunk_batch(
+                            poster, chunk, eff_deadline,
                         )
                         if not still_batch:
                             use_batch = False
-                            consumed, should_stop = _flush_chunk_single(
-                                poster, chunk, deadline,
+                            consumed, stop_reason = _flush_chunk_single(
+                                poster, chunk, eff_deadline,
                             )
                     else:
-                        consumed, should_stop = _flush_chunk_single(
-                            poster, chunk, deadline,
+                        consumed, stop_reason = _flush_chunk_single(
+                            poster, chunk, eff_deadline,
                         )
                     if consumed > 0:
-                        _consume_spool_prefix(chunk[:consumed])
-                    if should_stop:
-                        break
+                        if not _consume_spool_prefix(chunk[:consumed]):
+                            return "io_locked"
+                    if stop_reason is not None:
+                        return stop_reason
+                return "budget"
             finally:
                 poster.close()
     except Exception:
-        pass
+        return "io_locked"
 
 
 def _enroll(server, operator):
@@ -413,6 +484,8 @@ def main():
             sys.exit("enroll: need TF_SERVER and --operator <name>")
         _enroll(server, op)
         return
+
+    total_deadline = time.monotonic() + TOTAL_BUDGET
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", required=True)
@@ -495,8 +568,12 @@ def main():
         return
 
     # §3: flush any backlog first, then send; on failure spool (at-least-once).
-    _flush_spool(server)
-    if not _post(server, payload):
+    flush_status = _flush_spool(server, deadline=total_deadline)
+    if flush_status == "unreachable":
+        _spool_append(payload)
+        return
+    post_timeout = min(TIMEOUT, max(0.5, total_deadline - time.monotonic()))
+    if not _post(server, payload, timeout=post_timeout):
         _spool_append(payload)
 
 

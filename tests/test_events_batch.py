@@ -235,7 +235,8 @@ def test_batch_profile_shim_version_sensitive_gate_and_synthetic_heartbeat(
         assert prof["models"] == ["claude-opus"]
 
 
-def test_batch_commit_failure_does_not_mutate_pending_map(client, app_mod, monkeypatch):
+def test_batch_commit_failure_rolls_back_inserts_and_does_not_mutate_pending_map(
+        client, app_mod, monkeypatch):
     import server.routes.ingest as ingest
 
     app_mod.HEARTBEAT_BATCH_SECONDS = 3600
@@ -243,6 +244,7 @@ def test_batch_commit_failure_does_not_mutate_pending_map(client, app_mod, monke
         monkeypatch,
         "2026-06-12T00:00:00+00:00",
         "2026-06-12T00:01:00+00:00",
+        "2026-06-12T00:01:05+00:00",
     )
     ev(client, session_id="s-atomic", current_step="same")
     assert app_mod._heartbeat_pending == {}
@@ -259,6 +261,9 @@ def test_batch_commit_failure_does_not_mutate_pending_map(client, app_mod, monke
         def commit(self):
             raise RuntimeError("disk full")
 
+        def rollback(self):
+            return self._inner.rollback()
+
         def close(self):
             self._inner.close()
 
@@ -268,6 +273,107 @@ def test_batch_commit_failure_does_not_mutate_pending_map(client, app_mod, monke
         client.post("/v1/events/batch", json={"events": [
             {"operator": "alice", "runtime": "codex", "session_id": "s-atomic",
              "status": "running", "current_step": "same"},
+            {"operator": "alice", "runtime": "codex", "session_id": "s-atomic-new",
+             "status": "running", "current_step": "real-insert"},
         ]})
 
     assert app_mod._heartbeat_pending == {}
+    assert _event_rows(app_mod, "s-atomic-new") == []
+
+
+def test_batch_non_string_poison_pills_and_malformed_profile_skills(client, app_mod):
+    # Single endpoint also returns 400 instead of 500
+    assert client.post("/v1/events", json={
+        "operator": 123, "runtime": "codex", "session_id": "s1", "status": "running",
+    }).status_code == 400
+    assert client.post("/v1/events", json={
+        "operator": "alice", "runtime": "codex", "session_id": "s1",
+        "status": "running", "task": {"bad": 1},
+    }).status_code == 400
+
+    payload = {
+        "events": [
+            # 0: non-string required operator -> 400
+            {"operator": 123, "runtime": "codex", "session_id": "p0", "status": "running"},
+            # 1: non-string session_id -> 400
+            {"operator": "alice", "runtime": "codex", "session_id": 456, "status": "running"},
+            # 2: non-string optional scalar task -> 400
+            {"operator": "alice", "runtime": "codex", "session_id": "p2",
+             "status": "running", "task": {"bad": 1}},
+            # 3: non-string shim_version -> 400
+            {"operator": "alice", "runtime": "codex", "session_id": "p3",
+             "status": "running", "shim_version": ["v1"]},
+            # 4: valid event with malformed nested profile.skills -> 200, only valid string skills recorded
+            {"operator": "alice", "runtime": "codex", "session_id": "good-prof",
+             "status": "running", "current_step": "work",
+             "skills": {
+                 "local": 999,
+                 "cross": [{"name": 42}, None, ["nested"], {"name": "valid-skill"}, "plain-skill"],
+             }},
+            # 5: valid event after poison pills -> 200
+            {"operator": "alice", "runtime": "codex", "session_id": "good-after",
+             "status": "done", "current_step": "ok"},
+        ],
+    }
+    r = client.post("/v1/events/batch", json=payload)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["accepted"] == 2
+    assert body["rejected"] == 4
+    for idx in (0, 1, 2, 3):
+        assert body["results"][idx]["ok"] is False
+        assert body["results"][idx]["status"] == 400
+    assert body["results"][4]["ok"] is True and body["results"][4]["logged"] is True
+    assert body["results"][5]["ok"] is True and body["results"][5]["logged"] is True
+
+    assert len(_event_rows(app_mod, "good-prof")) == 1
+    assert len(_event_rows(app_mod, "good-after")) == 1
+    with app_mod.db() as conn:
+        seen = {row["name"] for row in conn.execute("SELECT name FROM skills_seen")}
+        assert seen == {"valid-skill", "plain-skill"}
+
+
+def test_batch_clears_preexisting_global_pending_on_transition_and_resume(
+        client, app_mod, monkeypatch):
+    app_mod.HEARTBEAT_BATCH_SECONDS = 3600
+    set_ingest_clock(
+        monkeypatch,
+        "2026-06-12T00:00:00+00:00",  # pre: s-pre-trans insert
+        "2026-06-12T00:01:00+00:00",  # pre: s-pre-trans pure heartbeat -> global pending
+        "2026-06-12T00:00:00+00:00",  # pre: s-pre-resume insert
+        "2026-06-12T00:01:00+00:00",  # pre: s-pre-resume pure heartbeat -> global pending
+        "2026-06-12T00:02:00+00:00",  # batch 0: s-pre-trans status transition -> done
+        "2026-06-12T00:05:00+00:00",  # batch 1: s-pre-resume gap > 180s -> heartbeat_resume
+    )
+    ev(client, session_id="s-pre-trans", status="running", current_step="work")
+    ev(client, session_id="s-pre-trans", status="running", current_step="work")
+    ev(client, session_id="s-pre-resume", status="running", current_step="work")
+    ev(client, session_id="s-pre-resume", status="running", current_step="work")
+
+    trans_eid = _event_rows(app_mod, "s-pre-trans")[0]["id"]
+    resume_eid = _event_rows(app_mod, "s-pre-resume")[0]["id"]
+    assert app_mod._heartbeat_pending == {
+        trans_eid: "2026-06-12T00:01:00+00:00",
+        resume_eid: "2026-06-12T00:01:00+00:00",
+    }
+
+    r = client.post("/v1/events/batch", json={"events": [
+        {"operator": "alice", "runtime": "codex", "session_id": "s-pre-trans",
+         "status": "done", "current_step": "finished"},
+        {"operator": "alice", "runtime": "codex", "session_id": "s-pre-resume",
+         "status": "running", "current_step": "work"},
+    ]})
+    assert r.status_code == 200
+    assert r.json()["accepted"] == 2
+    # Both pre-existing pending entries must be persisted and cleared from global map
+    assert app_mod._heartbeat_pending == {}
+
+    trans_rows = _event_rows(app_mod, "s-pre-trans")
+    assert len(trans_rows) == 2
+    assert trans_rows[0]["last_seen"] == "2026-06-12T00:01:00+00:00"
+    assert trans_rows[1]["status"] == "done"
+
+    resume_rows = _event_rows(app_mod, "s-pre-resume")
+    assert len(resume_rows) == 2
+    assert resume_rows[0]["last_seen"] == "2026-06-12T00:01:00+00:00"
+    assert resume_rows[1]["source"] == "heartbeat_resume"
