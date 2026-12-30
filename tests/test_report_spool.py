@@ -25,7 +25,8 @@ class _MockCollectorServer:
 
     def __init__(self, *, support_batch=True, batch_status=200,
                  single_status_fn=None, delay_sec=0.0, drop_after=0,
-                 path_prefix="", on_batch_hook=None, redirect_308_to=None):
+                 path_prefix="", on_batch_hook=None, redirect_308_to=None,
+                 redirect_status=308):
         self.support_batch = support_batch
         self.batch_status = batch_status
         self.single_status_fn = single_status_fn
@@ -34,9 +35,11 @@ class _MockCollectorServer:
         self.path_prefix = path_prefix.rstrip("/")
         self.on_batch_hook = on_batch_hook
         self.redirect_308_to = redirect_308_to
+        self.redirect_status = redirect_status
 
         self.lock = threading.Lock()
         self.received_events = []
+        self.received_headers = []
         self.batch_requests = 0
         self.single_requests = 0
         self.connections_opened = 0
@@ -68,12 +71,18 @@ class _MockCollectorServer:
                 if parent.delay_sec > 0:
                     time.sleep(parent.delay_sec)
                 if parent.redirect_308_to:
-                    self.send_response(308)
+                    self.send_response(parent.redirect_status)
                     self.send_header("Location", parent.redirect_308_to + self.path)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     return
+
+                with parent.lock:
+                    parent.received_headers.append({
+                        "x-tf-key": self.headers.get("X-TF-Key", ""),
+                        "x-tf-token": self.headers.get("X-TF-Token", ""),
+                    })
 
                 batch_path = parent.path_prefix + "/v1/events/batch"
                 single_path = parent.path_prefix + "/v1/events"
@@ -493,7 +502,7 @@ def test_keep_alive_poster_proxy_and_308_redirect_fallback(tmp_path, monkeypatch
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": "http://proxy.local:8080"})
     monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
     monkeypatch.setattr(
-        urllib.request, "urlopen",
+        tf_report, "_urlopen",
         lambda req, timeout=None: (calls.append((req.full_url, timeout)), _DummyResp())[1],
     )
     poster = tf_report._KeepAlivePoster("http://collector.example.com:8788")
@@ -502,23 +511,88 @@ def test_keep_alive_poster_proxy_and_308_redirect_fallback(tmp_path, monkeypatch
     assert len(calls) == 1
     assert calls[0][0] == "http://collector.example.com:8788/v1/events/batch"
 
-    # Part B: 308 redirect -> falls back to real urlopen and delivers to target server
+    # Part B: same-host 307 & 308 redirects preserve X-TF-Key / X-TF-Token
     monkeypatch.undo()
-    spool = tmp_path / "spool.ndjson"
-    _write_spool(spool, [_make_ev(i, "redir") for i in range(3)])
-    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+    monkeypatch.setenv("TF_KEY", "secret-team-key")
+    monkeypatch.setenv("TF_TOKEN", "ttk_operator_token")
+    for status_code in (307, 308):
+        spool = tmp_path / f"spool-{status_code}.ndjson"
+        _write_spool(spool, [_make_ev(i, f"redir{status_code}") for i in range(2)])
+        monkeypatch.setattr(tf_report, "SPOOL", str(spool))
 
+        target_srv = _MockCollectorServer(support_batch=True)
+        redir_srv = _MockCollectorServer(
+            support_batch=True, redirect_308_to=target_srv.url, redirect_status=status_code,
+        )
+        try:
+            tf_report._flush_spool(redir_srv.url)
+            assert not spool.exists()
+            assert [e["session_id"] for e in target_srv.received_events] == [
+                f"redir{status_code}-0", f"redir{status_code}-1",
+            ]
+            assert target_srv.received_headers[0]["x-tf-key"] == "secret-team-key"
+            assert target_srv.received_headers[0]["x-tf-token"] == "ttk_operator_token"
+        finally:
+            redir_srv.close()
+            target_srv.close()
+
+
+def test_redirect_blocks_cross_host_and_https_downgrade(tmp_path, monkeypatch):
+    assert tf_report._is_safe_redirect("https://a.example/v1/events", "https://a.example:8443/v1/events")
+    assert not tf_report._is_safe_redirect("https://a.example/v1/events", "http://a.example/v1/events")
+    assert not tf_report._is_safe_redirect("https://a.example/v1/events", "https://evil.example/v1/events")
+    assert not tf_report._is_safe_redirect("http://127.0.0.1:8000/v1/events", "http://localhost:8001/v1/events")
+    assert not tf_report._is_safe_redirect("http://127.0.0.1:8000/v1/events", "file:///etc/passwd")
+
+    # Cross-host 307/308 redirect from 127.0.0.1 -> localhost must NOT leak credentials
+    monkeypatch.setenv("TF_KEY", "secret-team-key")
+    monkeypatch.setenv("TF_TOKEN", "ttk_secret")
     target_srv = _MockCollectorServer(support_batch=True)
-    redir_srv = _MockCollectorServer(support_batch=True, redirect_308_to=target_srv.url)
+    cross_host_target = target_srv.url.replace("127.0.0.1", "localhost")
+    redir_srv = _MockCollectorServer(
+        support_batch=True, redirect_308_to=cross_host_target, redirect_status=308,
+    )
     try:
-        tf_report._flush_spool(redir_srv.url)
-        assert not spool.exists()
-        assert [e["session_id"] for e in target_srv.received_events] == [
-            "redir-0", "redir-1", "redir-2",
-        ]
+        # 1) _KeepAlivePoster rejects cross-host 308 and returns 308 without calling target
+        poster = tf_report._KeepAlivePoster(redir_srv.url)
+        code = poster.post_json("/v1/events/batch", {"events": [_make_ev(1)]}, 2.0)
+        poster.close()
+        assert code == 308
+        assert target_srv.received_events == []
+        assert target_srv.received_headers == []
+
+        # 2) _post (via _SafeRedirectHandler) also rejects cross-host 308
+        assert tf_report._post(redir_srv.url, _make_ev(2), timeout=2.0) is False
+        assert target_srv.received_events == []
+        assert target_srv.received_headers == []
     finally:
         redir_srv.close()
         target_srv.close()
+
+
+def test_malformed_server_url_never_raises_and_exhausted_budget_spools(tmp_path, monkeypatch):
+    assert tf_report._post("127.0.0.1:8788", _make_ev(1), timeout=1.0) is False
+    assert tf_report._post("http://127.0.0.1:badport", _make_ev(1), timeout=1.0) is False
+
+    for bad_url in ("127.0.0.1:8788", "http://127.0.0.1:badport", "ftp://127.0.0.1:21"):
+        poster = tf_report._KeepAlivePoster(bad_url)
+        assert poster.post_json("/v1/events/batch", {"events": []}, 1.0) is None
+        poster.close()
+
+    # Exhausted TOTAL_BUDGET skips _post and spools directly
+    spool = tmp_path / "spool.ndjson"
+    monkeypatch.setattr(tf_report, "SPOOL", str(spool))
+    monkeypatch.setattr(tf_report, "TOTAL_BUDGET", 0.0)
+    monkeypatch.setenv("TF_SERVER", "http://127.0.0.1:9")
+    monkeypatch.setenv("TF_OPERATOR", "alice")
+    monkeypatch.setenv("TF_RUNTIME", "codex")
+    post_called = []
+    monkeypatch.setattr(tf_report, "_post", lambda *a, **kw: (post_called.append(True), True)[1])
+    monkeypatch.setattr(sys, "argv", ["tf_report.py", "--status", "done", "--session", "s-budget"])
+    tf_report.main()
+    assert post_called == []
+    assert spool.exists()
+    assert len(spool.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_keep_alive_poster_reconnects_on_ssl_eof_error(monkeypatch):

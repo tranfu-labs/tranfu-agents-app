@@ -72,14 +72,48 @@ def _headers():
     return h
 
 
+def _is_safe_redirect(orig_url, target_url):
+    """Allow redirects only to http/https on the same host and never https -> http."""
+    try:
+        orig = urllib.parse.urlsplit(orig_url)
+        target = urllib.parse.urlsplit(target_url)
+    except Exception:
+        return False
+    orig_scheme = (orig.scheme or "").lower()
+    target_scheme = (target.scheme or "").lower()
+    if target_scheme not in ("http", "https"):
+        return False
+    if orig_scheme == "https" and target_scheme != "https":
+        return False
+    orig_host = (orig.hostname or "").lower()
+    target_host = (target.hostname or "").lower()
+    return bool(orig_host) and orig_host == target_host
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_safe_redirect(req.full_url, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+
+
+def _urlopen(req, timeout=TIMEOUT):
+    return _URL_OPENER.open(req, timeout=timeout)
+
+
 def _post(server, payload, timeout=TIMEOUT):
     """One best-effort POST. Returns True on success, False otherwise."""
     if timeout <= 0:
         return False
-    req = urllib.request.Request(server + "/v1/events", data=json.dumps(payload).encode(),
-                                 headers=_headers(), method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        req = urllib.request.Request(server + "/v1/events", data=json.dumps(payload).encode(),
+                                     headers=_headers(), method="POST")
+        with _urlopen(req, timeout=timeout):
             return True
     except Exception:
         return False
@@ -240,12 +274,23 @@ class _KeepAlivePoster:
 
     def __init__(self, server):
         self.server = server.rstrip("/")
-        parsed = urllib.parse.urlsplit(self.server)
-        self.scheme = (parsed.scheme or "http").lower()
-        self.host = parsed.hostname or ""
-        self.port = parsed.port
-        self.base_path = parsed.path.rstrip("/")
+        self.scheme = ""
+        self.host = ""
+        self.port = None
+        self.base_path = ""
         self._conn = None
+        try:
+            parsed = urllib.parse.urlsplit(self.server)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("http", "https") or not parsed.hostname:
+                return
+            self.scheme = scheme
+            self.host = parsed.hostname
+            self.port = parsed.port
+            self.base_path = parsed.path.rstrip("/")
+        except Exception:
+            self.host = ""
+            self.port = None
 
     def _connect(self, timeout):
         if self.scheme == "https":
@@ -272,9 +317,9 @@ class _KeepAlivePoster:
 
     @staticmethod
     def _post_via_urlopen(url, body, hdrs, timeout):
-        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+            with _urlopen(req, timeout=timeout) as resp:
                 resp.read()
                 return resp.status
         except urllib.error.HTTPError as exc:
@@ -326,11 +371,9 @@ class _KeepAlivePoster:
                 if resp.will_close:
                     self.close()
                 if status in (307, 308) and location:
-                    target_url = urllib.parse.urljoin(self.server + endpoint, location)
-                    target_scheme = urllib.parse.urlsplit(target_url).scheme.lower()
-                    if target_scheme not in ("http", "https") or (
-                        self.scheme == "https" and target_scheme != "https"
-                    ):
+                    orig_url = self.server + endpoint
+                    target_url = urllib.parse.urljoin(orig_url, location)
+                    if not _is_safe_redirect(orig_url, target_url):
                         return status
                     redir_timeout = self._effective_timeout(timeout, deadline)
                     if redir_timeout <= 0:
@@ -579,7 +622,11 @@ def main():
     if flush_status == "unreachable":
         _spool_append(payload)
         return
-    post_timeout = min(TIMEOUT, max(0.5, total_deadline - time.monotonic()))
+    remaining_budget = total_deadline - time.monotonic()
+    if remaining_budget <= 0.2:
+        _spool_append(payload)
+        return
+    post_timeout = min(TIMEOUT, remaining_budget)
     if not _post(server, payload, timeout=post_timeout):
         _spool_append(payload)
 
