@@ -19,14 +19,41 @@ Env: TF_SERVER (required to POST), TF_KEY (team write key), TF_TOKEN (per-operat
      token), TF_OPERATOR, TF_RUNTIME, TF_AGENT, TF_SESSION, TF_PARENT_SESSION,
      TF_REPORT_SKILLS=0 to suppress event-level skill usage metadata
 """
-import os, sys, json, argparse, urllib.request
+import argparse
+import contextlib
+import http.client
+import json
+import os
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — non-POSIX fallback
+    fcntl = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 PROTOCOL_VERSION = "0.1"
 TIMEOUT = 5                                    # §3 short timeout
+BATCH_TIMEOUT = 3.0                            # single batch POST timeout cap
 SPOOL = os.path.join(os.path.expanduser("~/.tranfu"), "spool.ndjson")
 SPOOL_MAX = 1000                               # §3 bounded spool (lines)
+BATCH_SIZE = 50                                # max events per batch POST
+BATCH_MAX_BYTES = 900 * 1024                   # stay safely below server 1 MiB limit
+FLUSH_BUDGET = 3.5                             # total flush time budget (< 8s hook timeout)
+IO_LOCK_TIMEOUT = 0.5                          # short lock timeout for spool file I/O
+_PERMANENT_ITEM_ERRORS = (400, 403, 413)
+_RECONNECT_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+)
 
 
 def _headers():
@@ -48,46 +75,322 @@ def _post(server, payload):
         return False
 
 
+def _lock_path(name):
+    spool_dir = os.path.dirname(SPOOL) or "."
+    return os.path.join(spool_dir, name)
+
+
+@contextlib.contextmanager
+def _file_lock(path, blocking=False, timeout=0.0):
+    """POSIX flock wrapper. Silently degrades to no-op on non-POSIX platforms.
+
+    Lock files are intentionally never unlinked so concurrent processes always
+    contend on the same inode.
+    """
+    if fcntl is None:  # pragma: no cover — non-POSIX fallback
+        yield True
+        return
+    fh = None
+    acquired = False
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fh = open(path, "a+")
+        deadline = time.monotonic() + max(0.0, timeout) if blocking else 0.0
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if not blocking or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            except OSError:
+                break
+        yield acquired
+    except Exception:
+        if not acquired:
+            yield False
+    finally:
+        if fh is not None:
+            if acquired:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
+def _atomic_write_lines(path, lines):
+    """Atomically replace spool file with remaining lines, or unlink when empty.
+    Caller must hold spool.io.lock."""
+    if not lines:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    spool_dir = os.path.dirname(path) or "."
+    os.makedirs(spool_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".spool.", suffix=".tmp", dir=spool_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            tf.write("\n".join(lines) + "\n")
+            tf.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _read_spool_lines():
+    if not os.path.exists(SPOOL):
+        return []
+    with open(SPOOL, encoding="utf-8", errors="replace") as f:
+        return [ln for ln in f.read().splitlines() if ln.strip()]
+
+
 def _spool_append(payload):
     try:
-        os.makedirs(os.path.dirname(SPOOL), exist_ok=True)
-        with open(SPOOL, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        # keep bounded: drop oldest lines if over the cap
-        with open(SPOOL, encoding="utf-8") as f:
-            lines = f.readlines()
-        if len(lines) > SPOOL_MAX:
-            with open(SPOOL, "w", encoding="utf-8") as f:
-                f.writelines(lines[-SPOOL_MAX:])
+        line = json.dumps(payload, ensure_ascii=False)
+        with _file_lock(_lock_path("spool.io.lock"), blocking=True, timeout=IO_LOCK_TIMEOUT) as ok:
+            if not ok:
+                return
+            os.makedirs(os.path.dirname(SPOOL) or ".", exist_ok=True)
+            with open(SPOOL, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            lines = _read_spool_lines()
+            if len(lines) > SPOOL_MAX:
+                _atomic_write_lines(SPOOL, lines[-SPOOL_MAX:])
     except Exception:
         pass
 
 
-def _flush_spool(server):
-    """At-least-once: try to resend spooled events in order before the new one.
-    Survives duplicates because the server dedups (§6)."""
-    if not os.path.exists(SPOOL):
+def _consume_spool_prefix(consumed_raw_lines):
+    """Remove the consumed prefix lines from SPOOL under spool.io.lock while
+    preserving any lines concurrently appended during network I/O."""
+    if not consumed_raw_lines:
         return
     try:
-        with open(SPOOL, encoding="utf-8") as f:
-            lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        with _file_lock(_lock_path("spool.io.lock"), blocking=True, timeout=IO_LOCK_TIMEOUT) as ok:
+            if not ok:
+                return
+            cur_lines = _read_spool_lines()
+            if not cur_lines:
+                try:
+                    os.unlink(SPOOL)
+                except FileNotFoundError:
+                    pass
+                return
+            n = len(consumed_raw_lines)
+            drop = 0
+            if cur_lines[:n] == consumed_raw_lines:
+                drop = n
+            else:
+                # Handle concurrent SPOOL_MAX trim that may have dropped the oldest lines.
+                for offset in range(1, n):
+                    tail = consumed_raw_lines[offset:]
+                    if cur_lines[:len(tail)] == tail:
+                        drop = len(tail)
+                        break
+            if drop > 0:
+                _atomic_write_lines(SPOOL, cur_lines[drop:])
     except Exception:
-        return
-    remaining = []
-    for i, ln in enumerate(lines):
+        pass
+
+
+def _select_batch(lines):
+    """Pick up to BATCH_SIZE lines whose combined encoded size stays within BATCH_MAX_BYTES."""
+    chunk = []
+    total_bytes = 32  # {"events":[]} framing overhead
+    for ln in lines[:BATCH_SIZE]:
+        ln_bytes = len(ln.encode("utf-8")) + 2
+        if chunk and total_bytes + ln_bytes > BATCH_MAX_BYTES:
+            break
+        chunk.append(ln)
+        total_bytes += ln_bytes
+    return chunk
+
+
+class _KeepAlivePoster:
+    """Stdlib HTTP/HTTPS Keep-Alive client supporting custom ports and path prefixes."""
+
+    def __init__(self, server):
+        parsed = urllib.parse.urlsplit(server)
+        self.scheme = (parsed.scheme or "http").lower()
+        self.host = parsed.hostname or ""
+        self.port = parsed.port
+        self.base_path = parsed.path.rstrip("/")
+        self._conn = None
+
+    def _connect(self, timeout):
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def post_json(self, endpoint, payload, timeout):
+        if not self.host:
+            return None
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs = _headers()
+        hdrs["Connection"] = "keep-alive"
+        path = self.base_path + endpoint
+        for attempt in range(2):
+            reused = self._conn is not None
+            try:
+                if self._conn is None:
+                    self._conn = self._connect(timeout)
+                else:
+                    self._conn.timeout = timeout
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(timeout)
+                self._conn.request("POST", path, body=body, headers=hdrs)
+                resp = self._conn.getresponse()
+                resp.read()
+                status = resp.status
+                if resp.will_close:
+                    self.close()
+                return status
+            except _RECONNECT_ERRORS:
+                self.close()
+                if reused and attempt == 0:
+                    continue
+                return None
+            except Exception:
+                self.close()
+                return None
+        return None
+
+
+def _flush_chunk_batch(poster, chunk, deadline):
+    """Try sending valid dict events in chunk via POST /v1/events/batch.
+
+    Returns (consumed_count, should_stop, keep_batch_mode).
+    """
+    valid = []
+    for ln in chunk:
         try:
             ev = json.loads(ln)
         except Exception:
             continue
-        if not _post(server, ev):
-            remaining = lines[i:]          # stop on first failure, keep the rest
-            break
-    try:
-        if remaining:
-            with open(SPOOL, "w", encoding="utf-8") as f:
-                f.write("\n".join(remaining) + "\n")
+        if isinstance(ev, dict):
+            valid.append(ev)
+    if not valid:
+        # Pure poison-pill chunk: consume immediately without hitting network.
+        return len(chunk), False, True
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0, True, True
+    status = poster.post_json(
+        "/v1/events/batch",
+        {"events": valid},
+        timeout=min(BATCH_TIMEOUT, max(0.2, rem)),
+    )
+    if status == 200:
+        # 200 means every item was either accepted or permanently rejected (400/403).
+        return len(chunk), False, True
+    if status in (404, 405, 413):
+        # Old server without batch endpoint (404/405) or oversized batch (413):
+        # fall back to Keep-Alive single-event POST.
+        return 0, False, False
+    return 0, True, True
+
+
+def _flush_chunk_single(poster, chunk, deadline):
+    """Fallback: send chunk one by one over a reused Keep-Alive connection.
+
+    Returns (consumed_count, should_stop).
+    """
+    consumed = 0
+    for ln in chunk:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return consumed, True
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            consumed += 1
+            continue
+        if not isinstance(ev, dict):
+            consumed += 1
+            continue
+        status = poster.post_json(
+            "/v1/events",
+            ev,
+            timeout=min(TIMEOUT, max(0.2, rem)),
+        )
+        if status is not None and (200 <= status < 300 or status in _PERMANENT_ITEM_ERRORS):
+            consumed += 1
         else:
-            os.remove(SPOOL)
+            return consumed, True
+    return consumed, False
+
+
+def _flush_spool(server):
+    """At-least-once bounded spool flush with non-blocking flusher lock,
+    batch-first delivery, Keep-Alive fallback, and atomic prefix truncation."""
+    if not os.path.exists(SPOOL):
+        return
+    try:
+        with _file_lock(_lock_path("spool.flush.lock"), blocking=False) as flush_ok:
+            if not flush_ok:
+                return
+            deadline = time.monotonic() + FLUSH_BUDGET
+            use_batch = True
+            poster = _KeepAlivePoster(server)
+            try:
+                while time.monotonic() < deadline:
+                    chunk = []
+                    with _file_lock(
+                        _lock_path("spool.io.lock"), blocking=True, timeout=IO_LOCK_TIMEOUT,
+                    ) as io_ok:
+                        if not io_ok:
+                            break
+                        lines = _read_spool_lines()
+                        if not lines:
+                            try:
+                                os.unlink(SPOOL)
+                            except FileNotFoundError:
+                                pass
+                            break
+                        chunk = _select_batch(lines)
+                    if not chunk:
+                        break
+                    if use_batch:
+                        consumed, should_stop, still_batch = _flush_chunk_batch(
+                            poster, chunk, deadline,
+                        )
+                        if not still_batch:
+                            use_batch = False
+                            consumed, should_stop = _flush_chunk_single(
+                                poster, chunk, deadline,
+                            )
+                    else:
+                        consumed, should_stop = _flush_chunk_single(
+                            poster, chunk, deadline,
+                        )
+                    if consumed > 0:
+                        _consume_spool_prefix(chunk[:consumed])
+                    if should_stop:
+                        break
+            finally:
+                poster.close()
     except Exception:
         pass
 

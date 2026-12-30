@@ -1,6 +1,6 @@
 # 规格:ingest(事件采集域)
 
-事实来源:`server/routes/ingest.py`(`POST /v1/events` 与 `POST /v1/enroll`)、`server/identity.py`(`canon_operator` / `verify_operator` — 身份归一化与 token 校验)、共用模块 `server/db.py`(写路径 + 全局 `_lock`)、`server/security.py`(写侧鉴权)、以及 `PROTOCOL.md`(TATP v0.1)。
+事实来源:`server/routes/ingest.py`(`POST /v1/events`、`POST /v1/events/batch` 与 `POST /v1/enroll`)、`server/identity.py`(`canon_operator` / `verify_operator` — 身份归一化与 token 校验)、共用模块 `server/db.py`(写路径 + 全局 `_lock`)、`server/security.py`(写侧鉴权)、以及 `PROTOCOL.md`(TATP v0.1)。
 
 ## 身份与字段
 - 身份 = `operator` + (`agent` 若有,否则 `runtime`)。
@@ -91,11 +91,23 @@
     加同一上界时，返回 200 ignored，不 INSERT、不 UPDATE、不入 pending、不标记 state dirty；截止前即时写与
     pending 也不得把 `last_seen` 推过该上界。新非 synthetic active 事件刷新服务端锚点。未来改 synthetic 名称时，
     旧 shim 支持窗口内必须同时识别旧名与新名。本规则不改变 180 秒在线、900 秒读侧分段或 ADR-0025 跨 session 累加。
+17. **批量事件采集 `POST /v1/events/batch` 与单条 `POST /v1/events` 语义一致。** 请求体为 `{"events": [...]}`，
+    整批请求体上限 `MAX_BATCH_BODY = 1 MiB`（超限 `413`），单批最多 `MAX_BATCH_EVENTS = 100` 条（超限或结构非法返回 `400`），
+    空列表返回 `200 {"ok": true, "accepted": 0, "rejected": 0, "results": []}`。批量接口复用单条事件的全部业务规则
+    （鉴权、身份归一化、`skill_uses`、profile、sticky `shim_version`、synthetic heartbeat 守门、`same_state` 180s 去重、
+    `heartbeat_resume` 与 pending 固化），在单次 `app._lock` + 单 SQLite 事务内按条目 `SAVEPOINT` 隔离执行；
+    单条 `400/403` 仅回滚该条并在 `results` 标明错误，不得阻塞同批其它合法条目。整批 `commit()` 成功后统一在
+    `_heartbeat_pending_lock` 内合并/清理批内 pending 变更，并按需触发一次 state dirty。
+18. **客户端 spool 补发必须防重放风暴与死循环。** `shims/tf_report.py` 在 POSIX 上使用非阻塞 `spool.flush.lock`
+    确保同一时刻最多一个进程执行 flush，并用短超时 `spool.io.lock` 仅包裹本地文件读写（绝不跨网络持有），防止
+    覆盖并发新追加的事件。flush 须受分批上限（默认 50 条）与总时间预算（默认 3.5s，低于 hook 8s 超时）约束，
+    每消费一批即原子截断已消费前缀；优先调用 `POST /v1/events/batch`，遇到旧服务端 `404/405` 时自动降级为
+    HTTP Keep-Alive 单条 `POST /v1/events`；坏 JSON 与服务端永久失败（`400/403/413`）直接消费跳过以防毒丸卡死。
 
 ## 签发端点防爆破(SHOULD)
 - `POST /v1/enroll`(凭 `TF_KEY` 签发持久 per-operator token)应纳入与管理接口同类的按 IP 速率限制
   (同一退避机制,独立计数桶),遏制对写侧钥匙的在线猜测;触发封锁返回 `429 + Retry-After`。
-- `POST /v1/events` 高频上报路径不纳入该限流(豁免),避免误伤正常心跳。
+- `POST /v1/events` 与 `POST /v1/events/batch` 高频上报路径不纳入该限流(豁免),避免误伤正常心跳。
 
 ## 配置
 

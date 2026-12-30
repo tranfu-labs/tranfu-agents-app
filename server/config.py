@@ -50,6 +50,8 @@ SENSITIVE_KEYS = ("input", "output", "instructions", "memory")
 
 # §8 size limits。
 MAX_BODY = 256 * 1024          # 拒绝整 POST > 该值 -> 413
+MAX_BATCH_BODY = 1024 * 1024   # 拒绝批量 POST > 1 MiB -> 413
+MAX_BATCH_EVENTS = 100         # 单批最大事件条数 -> 400
 MAX_CONTENT = 16 * 1024        # 持久化的 input/output,各
 MAX_META = 4 * 1024            # 持久化的 meta json
 MAX_SKILL_NAME = 160           # skill usage 元数据上限
