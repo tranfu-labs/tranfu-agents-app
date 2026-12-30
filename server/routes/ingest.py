@@ -1,7 +1,8 @@
 """ingest 域路由(对应 openspec/specs/ingest/spec.md)。
 
-- POST /v1/enroll  — admin 签发 per-operator token
-- POST /v1/events  — 心跳事件采集
+- POST /v1/enroll       — admin 签发 per-operator token
+- POST /v1/events       — 单条心跳事件采集
+- POST /v1/events/batch — 批量心跳事件采集
 
 注:DELETE /v1/events(legacy 兼容路径)归属 admin 域,见 server/routes/admin.py。
 """
@@ -97,18 +98,34 @@ def _queue_heartbeat(event_id, last_seen, ceiling=None):
     return True
 
 
-def _drop_pending_heartbeat(event_id):
-    if event_id is None:
-        return
-    with _heartbeat_pending_lock:
-        _heartbeat_pending.pop(int(event_id), None)
-
-
 def _pending_heartbeat(event_id):
     if event_id is None:
         return None
     with _heartbeat_pending_lock:
         return _heartbeat_pending.get(int(event_id))
+
+
+def _effective_pending(event_id, pending_overlay=None):
+    if event_id is None:
+        return None
+    eid = int(event_id)
+    if pending_overlay is not None and eid in pending_overlay:
+        return pending_overlay[eid]
+    return _pending_heartbeat(eid)
+
+
+def _commit_pending_overlay(pending_overlay):
+    if not pending_overlay:
+        return
+    with _heartbeat_pending_lock:
+        for event_id, value in pending_overlay.items():
+            if value is None:
+                _heartbeat_pending.pop(event_id, None)
+            else:
+                current = _heartbeat_pending.get(event_id)
+                _heartbeat_pending[event_id] = (
+                    _latest_heartbeat(current, value) or current or value
+                )
 
 
 def _latest_heartbeat(*values):
@@ -130,17 +147,18 @@ def _latest_heartbeat(*values):
     return latest_value
 
 
-def _last_confirmed_heartbeat(last):
+def _last_confirmed_heartbeat(last, pending_overlay=None):
     return _latest_heartbeat(
-        last["last_seen"], last["recv"], last["ts"], _pending_heartbeat(last["id"]),
+        last["last_seen"], last["recv"], last["ts"],
+        _effective_pending(last["id"], pending_overlay),
     )
 
 
-def _persist_pending_heartbeat(conn, last):
+def _persist_pending_heartbeat(conn, last, pending_overlay=None):
     """Stage a newer pending endpoint in SQLite before a successor row is inserted."""
     if last is None:
         return None
-    pending = _pending_heartbeat(last["id"])
+    pending = _effective_pending(last["id"], pending_overlay)
     if not pending:
         return None
     stored = _latest_heartbeat(last["last_seen"], last["recv"], last["ts"])
@@ -256,11 +274,186 @@ async def enroll(request: Request, x_tf_key: str = Header(default="")):
 
 
 # ---------------------------------------------------------------- ingest
+def _prepare_event(e, read_auth_ok):
+    """Validate and normalize one raw event object before taking DB locks."""
+    from server.config import MAX_CONTENT, MAX_META, PROFILE_KEYS, SENSITIVE_KEYS
+    if not isinstance(e, dict):
+        raise HTTPException(400, "event must be a JSON object")
+    for k in ("operator", "runtime", "status"):
+        v = e.get(k)
+        if not isinstance(v, str) or not v.strip():
+            raise HTTPException(400, "operator, runtime, session_id, status are required")
+    skill_name = _skill_use_name(e.get("skill"))
+    skill_mode = _skill_mode(e.get("skill_mode"))
+    sid_raw = e.get("session_id")
+    if sid_raw is not None and not isinstance(sid_raw, str):
+        raise HTTPException(400, "session_id must be a string")
+    if not sid_raw or not sid_raw.strip():
+        if skill_name:
+            return {"skill_ignored": True}
+        raise HTTPException(400, "operator, runtime, session_id, status are required")
+    for k in ("agent", "parent_session_id", "v", "task", "current_step",
+              "model", "ts", "input", "output", "shim_version"):
+        v = e.get(k)
+        if v is not None and not isinstance(v, str):
+            raise HTTPException(400, f"{k} must be a string")
+    recv_dt = now_utc()                            # server-authoritative time (§6)
+    recv = recv_dt.isoformat()
+    day = stats_day_for(recv_dt)
+    ts = e.get("ts") or recv
+    sid = sid_raw
+    status, step = e["status"], e.get("current_step")
+
+    # §5 read-side auth gate: drop sensitive fields unless read access is protected
+    src = e if read_auth_ok else {k: v for k, v in e.items() if k not in SENSITIVE_KEYS}
+    inp = _clip(src.get("input"), MAX_CONTENT)
+    outp = _clip(src.get("output"), MAX_CONTENT)
+    meta_json = (
+        _clip(json.dumps(src.get("meta"), ensure_ascii=False), MAX_META)
+        if src.get("meta") else None
+    )
+    profile = {k: src[k] for k in PROFILE_KEYS if src.get(k) is not None}
+    sv = src.get("shim_version")
+    shim_version = sv.strip() if isinstance(sv, str) and sv.strip() else None
+    return {
+        "skill_ignored": False,
+        "operator": src["operator"],
+        "runtime": src["runtime"],
+        "agent": src.get("agent"),
+        "session_id": sid,
+        "parent_session_id": src.get("parent_session_id"),
+        "v": src.get("v"),
+        "status": status,
+        "task": src.get("task"),
+        "current_step": step,
+        "model": src.get("model"),
+        "ts": ts,
+        "recv_dt": recv_dt,
+        "recv": recv,
+        "day": day,
+        "inp": inp,
+        "outp": outp,
+        "meta_json": meta_json,
+        "skill_name": skill_name,
+        "skill_mode": skill_mode,
+        "profile": profile,
+        "shim_version": shim_version,
+    }
+
+
+def _ingest_one_in_tx(conn, prepared, x_tf_token, pending_overlay):
+    """Execute one prepared event inside an open SQLite transaction.
+
+    Caller holds app._lock, owns conn.commit(), and merges pending_overlay
+    into _heartbeat_pending only after commit succeeds.
+    """
+    recv_dt = prepared["recv_dt"]
+    recv = prepared["recv"]
+    day = prepared["day"]
+    sid = prepared["session_id"]
+    status = prepared["status"]
+    step = prepared["current_step"]
+
+    state_dirty = False
+    # normalize identity: operator case/space-insensitive, runtime lowercased
+    op = canon_operator(conn, prepared["operator"], recv)
+    rt = (prepared["runtime"] or "").strip().lower()
+    ag = prepared["agent"] or rt                      # agent identity label
+    verified = 1 if verify_operator(conn, op, x_tf_token) else 0
+
+    # Usage is processed before heartbeat dedup so a repeated tool step can
+    # still record the first sighting of session×skill.
+    skill_name = prepared["skill_name"]
+    if skill_name:
+        if conn.execute("""INSERT OR IGNORE INTO skill_uses
+          (session_id,skill,mode,operator,runtime,day,first_seen) VALUES(?,?,?,?,?,?,?)""",
+          (sid, skill_name, prepared["skill_mode"], op, rt, day, recv)).rowcount:
+            state_dirty = True
+        conn.execute("INSERT OR IGNORE INTO skills_seen(name,first_day) VALUES(?,?)",
+                     (skill_name, day))
+
+    # OPTIONAL profile payload — full-snapshot replace per identity (§6)
+    profile = prepared["profile"]
+    if profile:
+        state_dirty = True
+        conn.execute("""INSERT INTO profiles(operator,ak,runtime,json,updated)
+          VALUES(?,?,?,?,?)
+          ON CONFLICT(operator,ak,runtime) DO UPDATE SET json=excluded.json,updated=excluded.updated""",
+          (op, ag, rt, json.dumps(profile, ensure_ascii=False), recv))
+        for nm in _skill_names(profile.get("skills")):
+            conn.execute("INSERT OR IGNORE INTO skills_seen(name,first_day) VALUES(?,?)", (nm, day))
+
+    # OPTIONAL shim_version — sticky per identity.
+    sv = prepared["shim_version"]
+    if sv:
+        if conn.execute("""INSERT INTO agent_shim_versions(operator,ak,runtime,shim_version,updated)
+          VALUES(?,?,?,?,?)
+          ON CONFLICT(operator,ak,runtime) DO UPDATE SET
+            shim_version=excluded.shim_version, updated=excluded.updated
+          WHERE agent_shim_versions.shim_version IS NOT excluded.shim_version""",
+          (op, ag, rt, sv, recv)).rowcount:
+            state_dirty = True
+
+    # dedup key now includes session_id (§6) so concurrent sessions of one
+    # identity don't swallow each other's liveness.
+    last = conn.execute("""SELECT id,status,current_step,last_seen,recv,ts FROM events
+        WHERE operator=? AND runtime=? AND COALESCE(agent,runtime)=? AND session_id=?
+        ORDER BY id DESC LIMIT 1""", (op, rt, ag, sid)).fetchone()
+    synthetic_deadline = None
+    if _is_turn_heartbeat(status, step):
+        synthetic_deadline, ignored_reason = _turn_heartbeat_window(
+            conn, op, rt, ag, sid, recv_dt,
+        )
+        if ignored_reason:
+            return {
+                "ok": True,
+                "heartbeat": True,
+                "ignored": True,
+                "reason": ignored_reason,
+                "verified": bool(verified),
+            }, state_dirty
+    same_state = (last and last["status"] == status
+                  and (last["current_step"] or "") == (step or ""))
+    confirmed = _last_confirmed_heartbeat(last, pending_overlay) if same_state else None
+    if same_state and not _heartbeat_gap_exceeded(confirmed, recv_dt):
+        eid = int(last["id"])
+        if not state_dirty and _heartbeat_batch_seconds() > 0:
+            _start_heartbeat_flush_thread()
+            bounded = _bounded_heartbeat(recv, synthetic_deadline)
+            current = _effective_pending(eid, pending_overlay)
+            pending_overlay[eid] = _latest_heartbeat(current, bounded) or current or bounded
+        else:
+            # semantic writes stay immediate; otherwise pure liveness can batch.
+            last_seen = _bounded_heartbeat(
+                _latest_heartbeat(confirmed, recv) or recv,
+                synthetic_deadline,
+            )
+            conn.execute("UPDATE events SET last_seen=? WHERE id=?", (last_seen, eid))
+            state_dirty = True
+            pending_overlay[eid] = None
+        return {"ok": True, "heartbeat": True, "verified": bool(verified)}, state_dirty
+
+    pending_to_drop = _persist_pending_heartbeat(conn, last, pending_overlay)
+    event_source = "heartbeat_resume" if same_state else "heartbeat"
+    conn.execute("""INSERT INTO events
+      (ts,recv,day,last_seen,v,operator,agent,runtime,session_id,parent_session_id,verified,
+       status,task,current_step,model,input,output,meta,source)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      (prepared["ts"], recv, day, recv, prepared["v"], op, prepared["agent"], rt, sid,
+       prepared["parent_session_id"], verified, status,
+       prepared["task"], step, prepared["model"],
+       prepared["inp"], prepared["outp"], prepared["meta_json"], event_source))
+    _maybe_prune(conn)
+    if pending_to_drop is not None:
+        pending_overlay[int(last["id"])] = None
+    return {"ok": True, "logged": True, "verified": bool(verified)}, True
+
+
 @router.post("/v1/events")
 async def ingest_event(request: Request, x_tf_key: str = Header(default=""),
                        x_tf_token: str = Header(default="")):
-    from server import app  # 延迟读 _lock / MAX_BODY 等等(MAX_BODY 是 config 常量,通过 app re-export)
-    from server.config import MAX_BODY, MAX_CONTENT, MAX_META, PROFILE_KEYS, SENSITIVE_KEYS
+    from server import app
+    from server.config import MAX_BODY
     check_auth(x_tf_key)
     # §8 reject oversized bodies before parsing
     raw = await request.body()
@@ -270,124 +463,84 @@ async def ingest_event(request: Request, x_tf_key: str = Header(default=""),
         e = json.loads(raw)
     except Exception:
         raise HTTPException(400, "invalid JSON body")
-    if not all(e.get(k) for k in ("operator", "runtime", "status")):
-        raise HTTPException(400, "operator, runtime, session_id, status are required")
-    skill_name = _skill_use_name(e.get("skill"))
-    skill_mode = _skill_mode(e.get("skill_mode"))
-    if not e.get("session_id"):
-        if skill_name:
-            return {"ok": True, "logged": False, "skill_ignored": True}
-        raise HTTPException(400, "operator, runtime, session_id, status are required")
-    recv_dt = now_utc()                            # server-authoritative time (§6)
-    recv = recv_dt.isoformat()
-    day = stats_day_for(recv_dt)
-    ts = e.get("ts") or recv
-    sid = e["session_id"]
-    status, step = e["status"], e.get("current_step")
+    prepared = _prepare_event(e, app.READ_AUTH_OK)
+    if prepared["skill_ignored"]:
+        return {"ok": True, "logged": False, "skill_ignored": True}
 
-    # §5 read-side auth gate: drop sensitive fields unless read access is protected
-    if not app.READ_AUTH_OK:
-        for k in SENSITIVE_KEYS:
-            e.pop(k, None)
-    inp = _clip(e.get("input"), MAX_CONTENT)
-    outp = _clip(e.get("output"), MAX_CONTENT)
-    meta_json = _clip(json.dumps(e.get("meta"), ensure_ascii=False), MAX_META) if e.get("meta") else None
-
+    pending_overlay = {}
     with app._lock, closing(db()) as conn:
-        state_dirty = False
-        # normalize identity: operator case/space-insensitive, runtime lowercased
-        op = canon_operator(conn, e["operator"], recv)
-        rt = (e["runtime"] or "").strip().lower()
-        ag = e.get("agent") or rt                      # agent identity label
-        verified = 1 if verify_operator(conn, op, x_tf_token) else 0
-
-        # Usage is processed before heartbeat dedup so a repeated tool step can
-        # still record the first sighting of session×skill.
-        if skill_name:
-            if conn.execute("""INSERT OR IGNORE INTO skill_uses
-              (session_id,skill,mode,operator,runtime,day,first_seen) VALUES(?,?,?,?,?,?,?)""",
-              (sid, skill_name, skill_mode, op, rt, day, recv)).rowcount:
-                state_dirty = True
-            conn.execute("INSERT OR IGNORE INTO skills_seen(name,first_day) VALUES(?,?)",
-                         (skill_name, day))
-
-        # OPTIONAL profile payload — full-snapshot replace per identity (§6)
-        profile = {k: e[k] for k in PROFILE_KEYS if e.get(k) is not None}
-        if profile:
-            state_dirty = True
-            conn.execute("""INSERT INTO profiles(operator,ak,runtime,json,updated)
-              VALUES(?,?,?,?,?)
-              ON CONFLICT(operator,ak,runtime) DO UPDATE SET json=excluded.json,updated=excluded.updated""",
-              (op, ag, rt, json.dumps(profile, ensure_ascii=False), recv))
-            for nm in _skill_names(profile.get("skills")):
-                conn.execute("INSERT OR IGNORE INTO skills_seen(name,first_day) VALUES(?,?)", (nm, day))
-
-        # OPTIONAL shim_version — sticky per identity. Top-level field on every
-        # heartbeat in the new protocol; older shims only set it inside the
-        # SessionStart profile, but tf_profile.collect() flattens it to the same
-        # top-level key, so a single read covers both. We never clear the row
-        # when the field is absent — that's the whole point of sticky.
-        sv = e.get("shim_version")
-        if isinstance(sv, str) and sv.strip():
-            if conn.execute("""INSERT INTO agent_shim_versions(operator,ak,runtime,shim_version,updated)
-              VALUES(?,?,?,?,?)
-              ON CONFLICT(operator,ak,runtime) DO UPDATE SET
-                shim_version=excluded.shim_version, updated=excluded.updated
-              WHERE agent_shim_versions.shim_version IS NOT excluded.shim_version""",
-              (op, ag, rt, sv.strip(), recv)).rowcount:
-                state_dirty = True
-
-        # dedup key now includes session_id (§6) so concurrent sessions of one
-        # identity don't swallow each other's liveness.
-        last = conn.execute("""SELECT id,status,current_step,last_seen,recv,ts FROM events
-            WHERE operator=? AND runtime=? AND COALESCE(agent,runtime)=? AND session_id=?
-            ORDER BY id DESC LIMIT 1""", (op, rt, ag, sid)).fetchone()
-        synthetic_deadline = None
-        if _is_turn_heartbeat(status, step):
-            synthetic_deadline, ignored_reason = _turn_heartbeat_window(
-                conn, op, rt, ag, sid, recv_dt,
-            )
-            if ignored_reason:
-                conn.commit()
-                if state_dirty:
-                    _mark_state_dirty()
-                return {
-                    "ok": True,
-                    "heartbeat": True,
-                    "ignored": True,
-                    "reason": ignored_reason,
-                    "verified": bool(verified),
-                }
-        same_state = (last and last["status"] == status
-                      and (last["current_step"] or "") == (step or ""))
-        confirmed = _last_confirmed_heartbeat(last) if same_state else None
-        if same_state and not _heartbeat_gap_exceeded(confirmed, recv_dt):
-            if state_dirty or not _queue_heartbeat(last["id"], recv, synthetic_deadline):
-                # semantic writes stay immediate; otherwise pure liveness can batch.
-                last_seen = _bounded_heartbeat(
-                    _latest_heartbeat(confirmed, recv) or recv,
-                    synthetic_deadline,
-                )
-                conn.execute("UPDATE events SET last_seen=? WHERE id=?", (last_seen, last["id"]))
-                state_dirty = True
-            conn.commit()
-            if state_dirty:
-                # The committed immediate write supersedes any older pending value.
-                _drop_pending_heartbeat(last["id"])
-                _mark_state_dirty()
-            return {"ok": True, "heartbeat": True, "verified": bool(verified)}
-        pending_to_drop = _persist_pending_heartbeat(conn, last)
-        event_source = "heartbeat_resume" if same_state else "heartbeat"
-        conn.execute("""INSERT INTO events
-          (ts,recv,day,last_seen,v,operator,agent,runtime,session_id,parent_session_id,verified,
-           status,task,current_step,model,input,output,meta,source)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (ts, recv, day, recv, e.get("v"), op, e.get("agent"), rt, sid,
-           e.get("parent_session_id"), verified, status,
-           e.get("task"), step, e.get("model"), inp, outp, meta_json, event_source))
-        _maybe_prune(conn)
+        result, state_dirty = _ingest_one_in_tx(conn, prepared, x_tf_token, pending_overlay)
         conn.commit()
-        if pending_to_drop is not None:
-            _drop_pending_heartbeat(last["id"])
-    _mark_state_dirty()
-    return {"ok": True, "logged": True, "verified": bool(verified)}
+        _commit_pending_overlay(pending_overlay)
+    if state_dirty:
+        _mark_state_dirty()
+    return result
+
+
+@router.post("/v1/events/batch")
+async def ingest_events_batch(request: Request, x_tf_key: str = Header(default=""),
+                              x_tf_token: str = Header(default="")):
+    from server import app
+    from server.config import MAX_BATCH_BODY, MAX_BATCH_EVENTS
+    check_auth(x_tf_key)
+    raw = await request.body()
+    if len(raw) > MAX_BATCH_BODY:
+        raise HTTPException(413, f"body exceeds {MAX_BATCH_BODY} bytes")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "invalid JSON body")
+    if not isinstance(body, dict) or not isinstance(body.get("events"), list):
+        raise HTTPException(400, "events list is required")
+    events = body["events"]
+    if len(events) > MAX_BATCH_EVENTS:
+        raise HTTPException(400, f"batch exceeds {MAX_BATCH_EVENTS} events")
+    if not events:
+        return {"ok": True, "accepted": 0, "rejected": 0, "results": []}
+
+    pending_overlay = {}
+    any_dirty = False
+    accepted = 0
+    rejected = 0
+    results = []
+    with app._lock, closing(db()) as conn:
+        conn.execute("BEGIN")
+        try:
+            for i, raw_item in enumerate(events):
+                try:
+                    prepared = _prepare_event(raw_item, app.READ_AUTH_OK)
+                except HTTPException as exc:
+                    rejected += 1
+                    results.append({
+                        "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
+                    })
+                    continue
+                if prepared["skill_ignored"]:
+                    accepted += 1
+                    results.append({"index": i, "ok": True, "logged": False, "skill_ignored": True})
+                    continue
+                sp = f"item_{i}"
+                conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    res, dirty = _ingest_one_in_tx(conn, prepared, x_tf_token, pending_overlay)
+                except HTTPException as exc:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    rejected += 1
+                    results.append({
+                        "index": i, "ok": False, "status": exc.status_code, "detail": exc.detail,
+                    })
+                    continue
+                conn.execute(f"RELEASE SAVEPOINT {sp}")
+                accepted += 1
+                if dirty:
+                    any_dirty = True
+                results.append({"index": i, **res})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        _commit_pending_overlay(pending_overlay)
+    if any_dirty:
+        _mark_state_dirty()
+    return {"ok": True, "accepted": accepted, "rejected": rejected, "results": results}

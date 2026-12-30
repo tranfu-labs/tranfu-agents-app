@@ -14,12 +14,18 @@ def _skill_names(skills):
     out = []
     if isinstance(skills, dict):
         for grp in ("local", "cross"):
-            for s in skills.get(grp) or []:
-                out.append(s.get("name") if isinstance(s, dict) else s)
+            items = skills.get(grp)
+            if isinstance(items, list):
+                for s in items:
+                    name = s.get("name") if isinstance(s, dict) else s
+                    if isinstance(name, str) and name:
+                        out.append(name)
     elif isinstance(skills, list):
         for s in skills:
-            out.append(s.get("name") if isinstance(s, dict) else s)
-    return [n for n in out if n]
+            name = s.get("name") if isinstance(s, dict) else s
+            if isinstance(name, str) and name:
+                out.append(name)
+    return out
 
 
 def _skill_use_name(value):
